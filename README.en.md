@@ -14,7 +14,7 @@
     <img src="https://img.shields.io/badge/AI-Two%20Agents-EC4899?style=for-the-badge" alt="Two agent workflows" />
     <img src="https://img.shields.io/badge/License-MIT-16A34A?style=for-the-badge" alt="MIT License" />
   </p>
-  <p><strong>Current version: 0.2.3 · Two agents, region settings, and category learning</strong></p>
+  <p><strong>Current version: 0.3.0 · Web payment rules and desktop parity</strong></p>
   <p><strong>LANGUAGE</strong><br />
   <a href="README.md">简体中文</a> · English · <a href="README.ja.md">日本語</a></p>
 </div>

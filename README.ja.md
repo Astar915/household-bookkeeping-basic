@@ -14,7 +14,7 @@
     <img src="https://img.shields.io/badge/AI-Two%20Agents-EC4899?style=for-the-badge" alt="2つの Agent" />
     <img src="https://img.shields.io/badge/License-MIT-16A34A?style=for-the-badge" alt="MIT License" />
   </p>
-  <p><strong>現在のバージョン：0.2.3 · 2つの Agent・地域設定・カテゴリ学習</strong></p>
+  <p><strong>現在のバージョン：0.3.0 · Web支払ルールとデスクトップ機能の互換性</strong></p>
   <p><strong>LANGUAGE</strong><br />
   <a href="README.md">简体中文</a> · <a href="README.en.md">English</a> · 日本語</p>
 </div>
