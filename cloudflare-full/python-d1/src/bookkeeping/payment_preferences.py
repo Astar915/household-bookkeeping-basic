@@ -21,6 +21,38 @@ class PaymentPromptSettingsConflict(PaymentPromptSettingsError):
     """Another app window changed payment preferences while this editor was open."""
 
 
+def _normalize_order_sources(raw_sources: Any, expected_count: int, error_type: type[Exception]) -> list[dict[str, Any]]:
+    if not isinstance(raw_sources, list) or len(raw_sources) != expected_count:
+        raise error_type("每个扣款来源都必须绑定一个账户和不足处理策略。")
+    cleaned: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for raw in raw_sources:
+        if not isinstance(raw, Mapping):
+            raise error_type("扣款来源账户引用无效。")
+        raw_id = raw.get("account_id")
+        if isinstance(raw_id, bool) or not isinstance(raw_id, (int, str)):
+            raise error_type("扣款来源账户引用无效。")
+        try:
+            account_id = str(int(raw_id))
+        except (TypeError, ValueError):
+            raise error_type("扣款来源账户引用无效。") from None
+        if int(account_id) < 1 or account_id in seen_ids:
+            raise error_type("扣款顺序不能包含无效或重复的账户引用。")
+        seen_ids.add(account_id)
+        account_name = raw.get("account_name")
+        strategy = raw.get("insufficient_strategy")
+        if not isinstance(account_name, str) or not account_name.strip():
+            raise error_type("扣款来源账户名称无效。")
+        if strategy not in {"partial", "skip"}:
+            raise error_type("不足处理策略只能选择可付一部分或不足时跳过。")
+        cleaned.append({
+            "account_id": account_id,
+            "account_name": account_name.strip(),
+            "insufficient_strategy": strategy,
+        })
+    return cleaned
+
+
 def _settings_path() -> Path:
     return app_data_directory() / "payment_prompts.json"
 
@@ -223,13 +255,17 @@ class PaymentPromptStore:
             method = method.strip()
             purpose = purpose.strip()
             currency = currency.strip().upper()
+            allocation_mode = raw.get("allocation_mode", "split")
             if currency in {"不限", "ANY", "ALL"}:
                 currency = ""
             if currency not in {"", "JPY", "CNY", "USD"}:
                 raise ValueError("profile currency is unsupported")
             if not method:
                 raise ValueError("payment method cannot be empty")
+            if not isinstance(allocation_mode, str) or allocation_mode not in {"split", "whole", "per_source"}:
+                raise ValueError("profile allocation mode is unsupported")
             profile = {"payment_method": method, "purpose": purpose}
+            profile["allocation_mode"] = allocation_mode
             if "currency" in raw:
                 profile["currency"] = currency
             if "account_order" in raw:
@@ -243,6 +279,13 @@ class PaymentPromptStore:
                 if len(account_order) != len(raw_order) or len(set(account_order)) != len(account_order):
                     raise ValueError("profile account order contains invalid or duplicate accounts")
                 profile["account_order"] = account_order
+            if "account_order_sources" in raw:
+                order_length = len(profile.get("account_order") or [])
+                profile["account_order_sources"] = _normalize_order_sources(
+                    raw.get("account_order_sources"), order_length, ValueError,
+                )
+            if allocation_mode == "per_source" and len(profile.get("account_order_sources") or []) != len(profile.get("account_order") or []):
+                raise ValueError("per-source allocation requires a stable policy for each account")
             profiles.append(profile)
         default_index = saved.get("default_index")
         if not profiles:
@@ -335,6 +378,10 @@ class PaymentPromptStore:
             if not method:
                 raise PaymentPromptSettingsError("每种支付方式都要填写名称。")
             cleaned_profile = {"payment_method": method, "purpose": purpose}
+            allocation_mode = profile.get("allocation_mode", "split")
+            if not isinstance(allocation_mode, str) or allocation_mode not in {"split", "whole", "per_source"}:
+                raise PaymentPromptSettingsError("付款方式选择无效。")
+            cleaned_profile["allocation_mode"] = allocation_mode
             if "currency" in profile:
                 currency = str(profile.get("currency") or "").strip().upper()
                 if currency in {"不限", "ANY", "ALL"}:
@@ -353,6 +400,13 @@ class PaymentPromptStore:
                 if len(account_order) != len(raw_order) or len(set(account_order)) != len(account_order):
                     raise PaymentPromptSettingsError("扣款顺序不能有空账户或重复账户。")
                 cleaned_profile["account_order"] = account_order
+            if "account_order_sources" in profile:
+                order_length = len(cleaned_profile.get("account_order") or [])
+                cleaned_profile["account_order_sources"] = _normalize_order_sources(
+                    profile.get("account_order_sources"), order_length, PaymentPromptSettingsError,
+                )
+            if allocation_mode == "per_source" and len(cleaned_profile.get("account_order_sources") or []) != len(cleaned_profile.get("account_order") or []):
+                raise PaymentPromptSettingsError("逐来源模式要求每个扣款来源都绑定账户和处理策略。")
             cleaned.append(cleaned_profile)
         if cleaned:
             if default_index is None and not require_default:

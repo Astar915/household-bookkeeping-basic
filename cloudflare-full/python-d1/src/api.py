@@ -34,6 +34,7 @@ from ledger_runtime import (
     import_ledger,
     list_transactions,
     load_mobile_config,
+    point_calendar_snapshot,
     read_backup,
     restore_bundle,
     first_run_setup_required,
@@ -437,6 +438,21 @@ async def dispatch(request, env):
                 start = query.get("start", ["1900-01-01"])[0]
                 end = query.get("end", ["2199-12-31"])[0]
                 return json_response(await list_transactions(database, env, user_id, start, end))
+            if path == "/api/point-calendar":
+                account_id = query.get("accountId", [""])[0]
+                year = query.get("year", [""])[0]
+                month = query.get("month", [""])[0]
+                months = query.get("months", ["1"])[0]
+                if not re.fullmatch(r"[1-9]\d{0,18}", account_id):
+                    raise ValueError("请选择有效的积分账户。")
+                if not re.fullmatch(r"\d{4}", year) or not re.fullmatch(r"\d{1,2}", month):
+                    raise ValueError("积分日历月份无效，请重新选择。")
+                if months not in {"1", "2"}:
+                    raise ValueError("积分日历最多可同时读取两个月。")
+                return json_response(await point_calendar_snapshot(
+                    database, user_id, int(account_id), int(year), int(month), env,
+                    int(months),
+                ))
             if path == "/api/model-balance":
                 agent = query.get("agent", ["bookkeeping"])[0]
                 vision = query.get("vision", ["0"])[0] == "1"
@@ -481,7 +497,7 @@ async def dispatch(request, env):
             print(f"D1 API request failed ({type(exc).__name__}) at {locations}.")
             return json_response({"error": "服务暂时无法读取账本，请稍后重试。"}, status=500)
 
-    if path == "/__internal/job/advance":
+    if path in {"/__internal/job/advance", "/__internal/job/points-failed"}:
         # This route is reachable only through the separate Workflow worker's
         # service binding. The shared secret protects it from public callers.
         expected_secret = str(getattr(env, "APP_JOB_SHARED_SECRET", "") or "")
@@ -496,6 +512,32 @@ async def dispatch(request, env):
             operation_id = str(body.get("operationId", ""))
             if not user_id or len(user_id) > 80 or not OPERATION_ID_RE.fullmatch(operation_id):
                 raise ValueError("后台操作参数无效。")
+            if path == "/__internal/job/points-failed":
+                row = await database.prepare(
+                    "SELECT action,fingerprint FROM app_jobs WHERE user_id=? AND operation_id=?"
+                ).bind(user_id, operation_id).first()
+                if row is None or str(_field(row, "action")) != "point_reward_agent":
+                    raise ValueError("积分后台任务不存在。")
+                from model_jobs import load_job_payload
+                _action, data = await load_job_payload(
+                    database, env, user_id, operation_id,
+                    str(_field(row, "fingerprint")), "point_reward_agent",
+                )
+                values = data.get("transactionIds", [])
+                transaction_ids = []
+                for value in values if isinstance(values, list) else []:
+                    try:
+                        number = int(value)
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if number > 0 and number not in transaction_ids:
+                        transaction_ids.append(number)
+                from app_workflow import _save_point_reward_warnings
+                await _save_point_reward_warnings(
+                    database, env, user_id, transaction_ids,
+                    "积分后台服务暂时不可用，请联系管理员或点击修正。",
+                )
+                return json_response({"ok": True})
             from app_workflow import advance_job
             outcome = await advance_job(database, env, user_id, operation_id)
             # Workflow checkpoints contain only a terminal/continue marker;
@@ -618,6 +660,8 @@ async def dispatch(request, env):
         if path == "/api/auth/github/start":
             return json_response({"error": "GitHub 登录流程无效。"}, status=400)
         if path == "/api/logout":
+            if str(body.get("ownerId", "")) != str(user["id"]):
+                return json_response({"error": "当前登录账号已变化，请刷新页面后再退出。"}, status=409)
             cookies = await clear_session(database, request, secure=secure)
             return json_response({"ok": True}, headers=tuple(("Set-Cookie", item) for item in cookies))
         if path == "/api/action":

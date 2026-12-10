@@ -14,7 +14,8 @@ REPAYMENT_SOURCE_TYPES = {"bank", "wallet", "prepaid", "transit"}
 
 def credit_card_overview(database: Database, as_of: str | None = None) -> list[dict[str, Any]]:
     """Return current availability and user-defined debt estimates from limit snapshots."""
-    as_of_text = parse_date(as_of, getattr(database, "time_zone", DEFAULT_TIME_ZONE)).isoformat() if as_of else None
+    time_zone = getattr(database, "time_zone", DEFAULT_TIME_ZONE)
+    as_of_text = parse_date(as_of or regional_now(time_zone).date().isoformat(), time_zone).isoformat()
     cards = database.connection.execute(
         "SELECT * FROM accounts WHERE account_type='credit' ORDER BY name"
     ).fetchall()
@@ -22,12 +23,15 @@ def credit_card_overview(database: Database, as_of: str | None = None) -> list[d
         int(row["card_account_id"]): dict(row)
         for row in database.connection.execute(
             """SELECT r.*,source.name AS source_name,
+                      COALESCE(policy.recovery_mode,'same_day') AS recovery_mode,
+                      COALESCE(policy.recovery_day,1) AS recovery_day,
                       CASE WHEN p.status='pending' THEN p.amount_minor END AS amount_minor,
                       p.status AS amount_status
                FROM credit_repayment_rules r
                JOIN accounts source ON source.id=r.source_account_id
                LEFT JOIN credit_repayment_periods p
                  ON p.rule_id=r.id AND p.due_date=r.next_due_date
+               LEFT JOIN credit_repayment_recovery_policies policy ON policy.rule_id=r.id
                WHERE r.enabled=1"""
         )
     }
@@ -56,24 +60,41 @@ def credit_card_overview(database: Database, as_of: str | None = None) -> list[d
         limit_minor = int(snapshot["limit_minor"]) if snapshot else None
         available_minor = int(snapshot["available_minor"]) if snapshot else None
         if snapshot:
-            movements_query = """SELECT id,kind,amount_minor,account_amount_minor,
-                                        to_amount_minor,account_id,to_account_id
-                   FROM transactions
-                   WHERE balance_effect='posted'
-                     AND (occurred_on > ? OR (occurred_on = ? AND (
-                          created_at > ? OR (created_at = ? AND id > COALESCE(?,0)))))
-                     AND (account_id=? OR to_account_id=?)"""
+            movements_query = """SELECT t.id,t.kind,t.amount_minor,t.account_amount_minor,
+                                        t.to_amount_minor,t.account_id,t.to_account_id,
+                                        t.occurred_on,t.created_at,r.recovery_date,
+                                        COALESCE(r.recovery_date,t.occurred_on) AS credit_date
+                   FROM transactions t
+                   LEFT JOIN credit_repayment_recoveries r ON r.transaction_id=t.id
+                   WHERE t.balance_effect='posted'
+                     AND COALESCE(r.recovery_date,t.occurred_on)>=?
+                     AND (t.account_id=? OR t.to_account_id=?)"""
             movement_params: list[Any] = [
-                snapshot["snapshot_date"], snapshot["snapshot_date"], snapshot["created_at"],
-                snapshot["created_at"], snapshot["transaction_id"], card["id"], card["id"],
+                snapshot["snapshot_date"], card["id"], card["id"],
             ]
             if as_of_text:
-                movements_query += " AND occurred_on<=?"
+                movements_query += " AND COALESCE(r.recovery_date,t.occurred_on)<=?"
                 movement_params.append(as_of_text)
-            movements_query += " ORDER BY created_at,id"
+            movements_query += " ORDER BY credit_date,t.created_at,t.id"
             movements = database.connection.execute(movements_query, movement_params).fetchall()
             adjustment = 0
             for movement in movements:
+                movement_date = str(movement["credit_date"])
+                delayed_recovery = (
+                    movement["recovery_date"] is not None
+                    and str(movement["recovery_date"]) > str(movement["occurred_on"])
+                )
+                if movement_date == str(snapshot["snapshot_date"]):
+                    if delayed_recovery and snapshot["snapshot_type"] == "manual":
+                        continue
+                    if (
+                        str(movement["created_at"]) < str(snapshot["created_at"])
+                        or (
+                            str(movement["created_at"]) == str(snapshot["created_at"])
+                            and int(movement["id"]) <= int(snapshot["transaction_id"] or 0)
+                        )
+                    ):
+                        continue
                 if movement["kind"] == "expense" and movement["account_id"] == card["id"]:
                     card_amount = (
                         int(movement["account_amount_minor"])
@@ -126,6 +147,20 @@ def next_month_due_date(current_due_date: str, due_day: int | None = None) -> st
     return date(year, month, day).isoformat()
 
 
+def credit_recovery_date(
+    repayment_date: str, recovery_mode: str = "same_day", recovery_day: int = 1,
+) -> str:
+    """Resolve when a card repayment increases available credit."""
+    date_text = parse_date(repayment_date).isoformat()
+    if recovery_mode == "same_day":
+        return date_text
+    if recovery_mode != "next_month_day":
+        raise LedgerError("额度恢复方式无效")
+    if isinstance(recovery_day, bool) or not isinstance(recovery_day, int) or not 1 <= recovery_day <= 31:
+        raise LedgerError("额度恢复日期必须是下月1至31日")
+    return next_month_due_date(date_text, recovery_day)
+
+
 def save_credit_repayment_schedule(
     database: Database,
     *,
@@ -134,6 +169,8 @@ def save_credit_repayment_schedule(
     first_due_date: str,
     due_time: str = "09:00",
     amount: str | int | None = None,
+    recovery_mode: str = "same_day",
+    recovery_day: int = 1,
     today_value: str | date | None = None,
 ) -> int:
     """Save fixed repayment routing and an optional amount for one due date only."""
@@ -160,6 +197,10 @@ def save_credit_repayment_schedule(
         raise LedgerError("还款时间格式无效，请选择具体时间。") from exc
     if parsed_due_time.strftime("%H:%M") != due_time_text:
         raise LedgerError("还款时间格式无效，请选择具体时间。")
+    if recovery_mode not in {"same_day", "next_month_day"}:
+        raise LedgerError("额度恢复方式无效")
+    if isinstance(recovery_day, bool) or not isinstance(recovery_day, int) or not 1 <= recovery_day <= 31:
+        raise LedgerError("额度恢复日期必须是下月1至31日")
     local_today = parse_date(today_value, time_zone) if isinstance(today_value, str) else today_value
     if local_today is None:
         local_today = regional_now(time_zone).date()
@@ -216,6 +257,13 @@ def save_credit_repayment_schedule(
                  due_date_text, due_time_text, now, now),
             )
             schedule_id = int(cursor.lastrowid)
+
+        database.connection.execute(
+            """INSERT INTO credit_repayment_recovery_policies(rule_id,recovery_mode,recovery_day)
+               VALUES (?,?,?) ON CONFLICT(rule_id) DO UPDATE SET
+                   recovery_mode=excluded.recovery_mode,recovery_day=excluded.recovery_day""",
+            (schedule_id, recovery_mode, recovery_day),
+        )
 
         period = database.connection.execute(
             "SELECT id,status FROM credit_repayment_periods WHERE rule_id=? AND due_date=?",
@@ -322,6 +370,8 @@ def credit_repayment_schedules(database: Database) -> list[dict[str, Any]]:
     rows = database.connection.execute(
         """SELECT r.*,card.name AS card_name,card.currency AS card_currency,
                   source.name AS source_name,
+                  COALESCE(policy.recovery_mode,'same_day') AS recovery_mode,
+                  COALESCE(policy.recovery_day,1) AS recovery_day,
                   CASE WHEN p.status='pending' THEN p.amount_minor END AS amount_minor,
                   p.status AS amount_status
            FROM credit_repayment_rules r
@@ -329,6 +379,7 @@ def credit_repayment_schedules(database: Database) -> list[dict[str, Any]]:
            JOIN accounts source ON source.id=r.source_account_id
            LEFT JOIN credit_repayment_periods p
              ON p.rule_id=r.id AND p.due_date=r.next_due_date
+           LEFT JOIN credit_repayment_recovery_policies policy ON policy.rule_id=r.id
            WHERE r.enabled=1
            ORDER BY card.name"""
     ).fetchall()
@@ -395,10 +446,13 @@ def process_due_credit_repayments(
                 """SELECT r.*,card.name AS card_name,card.opening_date AS card_opening,
                           card.account_type AS card_type,card.currency AS card_currency,
                           source.name AS source_name,source.opening_date AS source_opening,
-                          source.account_type AS source_type,source.currency AS source_currency
+                          source.account_type AS source_type,source.currency AS source_currency,
+                          COALESCE(policy.recovery_mode,'same_day') AS recovery_mode,
+                          COALESCE(policy.recovery_day,1) AS recovery_day
                    FROM credit_repayment_rules r
                    JOIN accounts card ON card.id=r.card_account_id
                    JOIN accounts source ON source.id=r.source_account_id
+                   LEFT JOIN credit_repayment_recovery_policies policy ON policy.rule_id=r.id
                    WHERE r.id=? AND r.enabled=1""",
                 (schedule_id,),
             ).fetchone()
@@ -510,6 +564,13 @@ def process_due_credit_repayments(
                  f"{current['card_name']}本期应还（按用户当月填写金额）", created_at),
             )
             transaction_id = int(cursor.lastrowid)
+            recovery_date_text = credit_recovery_date(
+                due_date_text, str(current["recovery_mode"]), int(current["recovery_day"]),
+            )
+            database.connection.execute(
+                "INSERT INTO credit_repayment_recoveries(transaction_id,recovery_date) VALUES (?,?)",
+                (transaction_id, recovery_date_text),
+            )
             following_due_date = next_month_due_date(due_date_text, int(current["due_day"]))
             status = f"本期已记入账本 #{transaction_id}；未连接银行"
             database.connection.execute(
@@ -543,8 +604,9 @@ def recent_credit_repayments(database: Database, limit: int = 20) -> list[dict[s
     rows = database.connection.execute(
         """SELECT t.id,t.occurred_on,t.amount_minor,t.currency,c.minor_digits,t.to_amount_minor,
                   a.name AS source_name,d.name AS card_name,d.currency AS card_currency,
-                  t.description
+                  t.description,r.recovery_date
            FROM transactions t
+           LEFT JOIN credit_repayment_recoveries r ON r.transaction_id=t.id
            JOIN accounts a ON a.id=t.account_id
            JOIN accounts d ON d.id=t.to_account_id
            JOIN currencies c ON c.code=t.currency
@@ -563,6 +625,7 @@ def record_credit_card_repayment(
     amount: str | int,
     occurred_on: str,
     description: str = "",
+    recovery_date: str | None = None,
 ) -> int:
     """Record a card repayment as a transfer, never as a second expense."""
     card = database.account(card_name)
@@ -573,6 +636,13 @@ def record_credit_card_repayment(
         raise LedgerError("还款转出账户必须是银行、钱包、券/预付或交通卡账户")
     if source["currency"] != card["currency"]:
         raise LedgerError("还款账户与信用卡币种不同；此处不支持自动换汇")
+    repayment_date = parse_date(occurred_on, getattr(database, "time_zone", DEFAULT_TIME_ZONE)).isoformat()
+    recovery_date_text = (
+        parse_date(recovery_date, getattr(database, "time_zone", DEFAULT_TIME_ZONE)).isoformat()
+        if recovery_date else repayment_date
+    )
+    if recovery_date_text < repayment_date:
+        raise LedgerError("额度恢复日期不能早于实际还款日期")
     return database.add_transaction(
         occurred_on=occurred_on,
         kind="transfer",
@@ -582,4 +652,5 @@ def record_credit_card_repayment(
         to_account_name=card["name"],
         description=description.strip() or f"{card_name}信用卡还款",
         source="gui_card_repayment",
+        credit_recovery_date=recovery_date_text,
     )

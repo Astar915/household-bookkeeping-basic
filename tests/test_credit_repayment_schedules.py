@@ -24,7 +24,10 @@ class CreditRepaymentScheduleTests(unittest.TestCase):
         self.db.close()
         self.temp.cleanup()
 
-    def _save(self, *, due_time: str = "09:00", due_date: str = "2026-11-16") -> None:
+    def _save(
+        self, *, due_time: str = "09:00", due_date: str = "2026-11-16",
+        recovery_mode: str = "same_day", recovery_day: int = 1,
+    ) -> None:
         save_credit_repayment_schedule(
             self.db,
             card_name="Mercari Card",
@@ -32,6 +35,8 @@ class CreditRepaymentScheduleTests(unittest.TestCase):
             first_due_date=due_date,
             due_time=due_time,
             amount="1000",
+            recovery_mode=recovery_mode,
+            recovery_day=recovery_day,
             today_value="2026-11-16",
         )
 
@@ -74,6 +79,28 @@ class CreditRepaymentScheduleTests(unittest.TestCase):
     def test_invalid_local_time_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
             self._save(due_time="9:00")
+
+    def test_delayed_repayment_restores_credit_on_the_configured_day(self) -> None:
+        self._save(recovery_mode="next_month_day", recovery_day=15)
+        schedule = credit_card_overview(self.db)[0]["repayment_schedule"]
+        self.assertEqual((schedule["recovery_mode"], schedule["recovery_day"]), ("next_month_day", 15))
+
+        events = process_due_credit_repayments(self.db, "2026-11-16", current_time="09:00")
+        self.assertEqual([event["status"] for event in events], ["posted"])
+        transaction_id = int(events[0]["transaction_id"])
+        recovery = self.db.connection.execute(
+            "SELECT recovery_date FROM credit_repayment_recoveries WHERE transaction_id=?",
+            (transaction_id,),
+        ).fetchone()
+        self.assertEqual(recovery["recovery_date"], "2026-12-15")
+        cards_before = {
+            row["name"]: row for row in credit_card_overview(self.db, "2026-12-14")
+        }
+        cards_after = {
+            row["name"]: row for row in credit_card_overview(self.db, "2026-12-15")
+        }
+        self.assertEqual(cards_before["Mercari Card"]["available_minor"], 40000)
+        self.assertEqual(cards_after["Mercari Card"]["available_minor"], 41000)
 
     def test_database_validation_checks_saved_repayment_time(self) -> None:
         self._save(due_time="09:00")

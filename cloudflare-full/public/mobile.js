@@ -60,6 +60,9 @@ let workspaceEpoch = 0;
 let ledgerRangeRequest = 0;
 let workspaceError = "";
 let selectedPage = "home", assetTab = "cash", moreTab = "", reportDate = "", financialTab = "balance", settingsTab = "general", financeTrendMode = "daily", ledgerSearchTimer = null, ledgerRangeRows = null, backupDraft = null, favoritesEditing = false;
+let ledgerSelectionMode = false;
+const selectedLedgerIds = new Set();
+const MAX_BATCH_DELETE = 100;
 let accountViewMode = localStorage.getItem("hh-account-view") === "list" ? "list" : "cards";
 let heroProfitMode = true;
 let hiddenAmounts = localStorage.getItem("hh-hide-amounts") === "1";
@@ -67,7 +70,43 @@ let chatAgent = "ledger_query", chats = {bookkeeping:[], food_health:[], ledger_
 let modelBalances = {}, modelBalanceRequests = {}, modelBalanceCheckedAt = {}, modelBalanceSpend = {};
 let investmentQuotes = new Map(), investmentQuoteRequest = 0, mufgFundCatalogPromise = null;
 let paymentRulesDraft = null;
+let paymentRulesDraftRevision = null;
+let paymentRulesDraftDirty = false;
+let paymentRulesConflict = false;
+let paymentRulesDraftGeneration = 0;
+let paymentRulesActiveIndex = 0;
 let pointRewardsDraft = null;
+let pointRewardsDraftDirty = false;
+let pointRewardsDraftRevision = null;
+let pointRewardsConflict = false;
+let pointRewardsDraftGeneration = 0;
+let pointRewardsActiveIndex = 0, pointRewardsAnimateActive = false;
+let deleteLinkedPointRewardsDraft = null;
+let pointCalendarAccountId = "", pointCalendarMonth = "", pointCalendarData = null, pointCalendarLoadingKey = "", pointCalendarErrorKey = "", pointCalendarReloadPending = false, pointCalendarTodayKey = "";
+function pointCalendarCurrentDate(){
+  const timeZone=workspace?.preferences?.timeZone||cachedBootstrap?.timeZone||"Asia/Tokyo";
+  return dateAtTimeZone(new Date(),timeZone)||String(workspace?.date||"");
+}
+function refreshPointCalendarToday(){
+  if(!currentUser||!workspace)return;
+  const today=pointCalendarCurrentDate();
+  if(!today||today===pointCalendarTodayKey)return;
+  const previousCalendarMonth=pointCalendarTodayKey.slice(0,7);
+  const previouslyRendered=Boolean(pointCalendarTodayKey);
+  pointCalendarTodayKey=today;
+  if(!previouslyRendered)return;
+  const showingPoints=selectedPage==="more"&&moreTab==="points";
+  if(showingPoints&&pointCalendarMonth===previousCalendarMonth)pointCalendarMonth=today.slice(0,7);
+  pointCalendarData=null;pointCalendarErrorKey="";
+  if(workspace.pointCalendars){delete workspace.pointCalendars;void cacheSet("workspace:"+currentUser.id,workspace).catch(()=>{});}
+  if(showingPoints)renderModule("points");
+  void loadWorkspace(true).then(()=>{
+    const key=currentPointCalendarKey();
+    if(selectedPage==="more"&&moreTab==="points"&&key)void loadPointCalendar(key);
+  }).catch(()=>{});
+}
+window.setInterval(refreshPointCalendarToday,30_000);
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)refreshPointCalendarToday();});
 let activeJob = "", activeJobAgent = "", loadingJob = false, selectedHistory = null, agentSubmitting = false;
 let jobRecoveryOwner = "", settingsDraft = null, settingsInlineCapture = null, visibilityRefreshRunning = false;
 const sleepMobile = ms => new Promise(resolve => setTimeout(resolve,ms));
@@ -159,8 +198,10 @@ async function refreshModelBalance(agent=chatAgent,vision=false,{force=false}={}
   modelBalances[key]={...(modelBalances[key]||{}),loading:true};if(agent===chatAgent)renderModelUsagePanel();
   const owner=currentUser.id;
   modelBalanceRequests[key]=(async()=>{
+    const controller=new AbortController();
+    const timeout=setTimeout(()=>controller.abort(),8000);
     try{
-      const result=await api('/api/model-balance?agent='+encodeURIComponent(agent)+'&vision='+(vision?'1':'0'));
+      const result=await api('/api/model-balance?agent='+encodeURIComponent(agent)+'&vision='+(vision?'1':'0'),{signal:controller.signal});
       if(currentUser?.id!==owner)return null;
       modelBalances[key]=result;modelBalanceCheckedAt[key]=Date.now();
       if(agent===chatAgent){renderModelUsagePanel();}
@@ -168,7 +209,7 @@ async function refreshModelBalance(agent=chatAgent,vision=false,{force=false}={}
     }catch{
       if(currentUser?.id===owner){modelBalances[key]={error:true};modelBalanceCheckedAt[key]=Date.now();if(agent===chatAgent)renderModelUsagePanel();}
       return null;
-    }finally{delete modelBalanceRequests[key];}
+    }finally{clearTimeout(timeout);delete modelBalanceRequests[key];}
   })();
   return modelBalanceRequests[key];
 }
@@ -215,12 +256,52 @@ function mountMobile() {
   dlg.innerHTML='<form id="editorForm" autocomplete="off"><header class="sheet-heading"><button type="button" id="editorCancel" class="text-button"></button><h2 id="editorTitle"></h2><button type="submit" class="text-button accent" id="editorSave"></button></header><div id="editorBody" class="sheet-body"></div><footer id="editorFooter" class="sheet-footer"></footer></form>';
   document.body.append(dlg);
   $("#editorCancel").addEventListener("click",()=>dlg.close());
-  dlg.addEventListener("click",event=>{if(event.target===dlg)dlg.close();});
+  window.setupDialogBackdropDismiss?.(dlg);
   const device=document.createElement("dialog"); device.id="deviceDialog";device.className="dialog-card";
   device.innerHTML='<h2>GitHub</h2><p id="deviceHelp"></p><div id="deviceCode" class="device-code"></div><div id="deviceLinks"></div><button id="deviceClose" type="button" class="button secondary">'+m("暂时收起","閉じる","Dismiss")+'</button>';
   document.body.append(device);$("#deviceClose").onclick=()=>device.close();
   document.addEventListener("click",handleMobileClick);
-  document.addEventListener("change",event=>{if(event.target.id==="reportDate"){reportDate=event.target.value;guarded(()=>loadWorkspace(true));}});
+  document.addEventListener("input",event=>{
+    if(event.target.matches?.('[data-rule-key="allocation_mode"]')){
+      const editor=event.target.closest("[data-rule]"),rule=paymentRulesDraft?.[Number(editor?.dataset.rule)];
+      if(rule)rule._allocation_mode_explicit=true;
+    }
+    if(event.target.matches?.("[data-rule-key],[data-order-strategy]")){
+      paymentRulesDraftDirty=true;paymentRulesConflict=false;paymentRulesDraftGeneration++;capturePaymentRulesDraft();
+    }
+    if(event.target.matches?.("[data-point-rule-key]")||event.target.id==="pointDeleteLinkedRewards"){
+      pointRewardsDraftDirty=true;pointRewardsConflict=false;pointRewardsDraftGeneration++;capturePointRewardsDraft();
+    }
+  });
+  document.addEventListener("change",event=>{
+    if(event.target.matches?.('[data-rule-key="allocation_mode"]')){
+      const editor=event.target.closest("[data-rule]"),rule=paymentRulesDraft?.[Number(editor?.dataset.rule)];
+      if(rule)rule._allocation_mode_explicit=true;
+    }
+    if(event.target.matches?.("[data-order]")){
+      const editor=event.target.closest("[data-rule]"),rule=paymentRulesDraft?.[Number(editor?.dataset.rule)];
+      const accountId=String(event.target.selectedOptions?.[0]?.dataset?.accountId||"");
+      const existing=rule?.account_order_sources?.find(source=>String(source?.account_id||"")===accountId);
+      const policy=event.target.closest(".order-row")?.nextElementSibling?.querySelector?.("[data-order-strategy]");
+      if(policy)policy.value=existing?.insufficient_strategy==="skip"?"skip":"partial";
+    }
+    if(event.target.matches?.("[data-rule-key],[data-order],[data-order-strategy]")){
+      paymentRulesDraftDirty=true;paymentRulesConflict=false;paymentRulesDraftGeneration++;capturePaymentRulesDraft();
+    }
+    if(event.target.matches?.("[data-point-rule-key]")||event.target.id==="pointDeleteLinkedRewards"){
+      pointRewardsDraftDirty=true;pointRewardsConflict=false;pointRewardsDraftGeneration++;capturePointRewardsDraft();
+    }
+    if(event.target.id==="reportDate"){reportDate=event.target.value;guarded(()=>loadWorkspace(true));return;}
+    if(event.target.id==="pointCalendarAccountSelect"){
+      pointCalendarAccountId=String(event.target.value||"");pointCalendarData=null;pointCalendarErrorKey="";
+      renderModule("points");return;
+    }
+    if(event.target.matches?.('[data-point-rule-key="mode"],[data-point-rule-key="timing"]')){
+      capturePointRewardsDraft();
+      const rule=event.target.closest("[data-point-rule]");
+      if(rule)updatePointRewardRuleFields(rule);
+    }
+  });
   renderNavigation(); renderAgent();
   window.addEventListener("online",()=>loadWorkspace(true));
   if(window.visualViewport) window.visualViewport.addEventListener("resize",()=>{
@@ -250,9 +331,10 @@ function renderAccountViewControls() {
     button.title=labels[button.dataset.id]||"";
   });
 }
-function resetMorePageState(){settingsInlineCapture?.();settingsInlineCapture=null;paymentRulesDraft=null;pointRewardsDraft=null;moreTab="";favoritesEditing=false;settingsTab="general";}
+function resetMorePageState(){settingsInlineCapture?.();settingsInlineCapture=null;paymentRulesDraft=null;paymentRulesDraftRevision=null;paymentRulesDraftDirty=false;paymentRulesConflict=false;paymentRulesActiveIndex=0;pointRewardsDraft=null;pointRewardsDraftDirty=false;pointRewardsDraftRevision=null;pointRewardsConflict=false;pointRewardsActiveIndex=0;pointRewardsAnimateActive=false;deleteLinkedPointRewardsDraft=null;moreTab="";favoritesEditing=false;settingsTab="general";}
 function navigate(page) {
   if(selectedPage==="more"&&(page!=="more"||(page==="more"&&moreTab)))resetMorePageState();
+  if(page!=="ledger"&&ledgerSelectionMode){ledgerSelectionMode=false;selectedLedgerIds.clear();}
   selectedPage=page;renderNavigation();window.scrollTo({top:0,behavior:"instant"});if(page==="more")renderMore();
   if(page==="investment")void refreshInvestmentQuotes();
 }
@@ -276,7 +358,7 @@ async function readLedger(path,options={}) {
   }
 }
 async function applyPreparedPreview(item, pending=true, render=true) {
-  if(!item||item.ownerId!==currentUser?.id||item.type!=="prepared_agent"||!item.preview)return;
+  if(!item||item.ownerId!==currentUser?.id||item.type!=="prepared_agent"||!item.preview||item.conflict)return;
   const preview=item.preview;
   if(!workspace||workspaceOwner!==currentUser.id){
     workspace=null;
@@ -332,9 +414,9 @@ function applyQueuedTransaction(item,pending=true){
     cachedBootstrap.transactions=[...bootstrapRows.values()].sort((a,b)=>String(b.occurred_on||"").localeCompare(String(a.occurred_on||""))||((a.pendingSync===b.pendingSync)?Number(b.id||0)-Number(a.id||0):a.pendingSync?-1:1)).slice(0,100);
   }
 }
-const LOCAL_FIRST_ACTIONS=new Set(["settings","onboarding_save","payment_rules","point_rewards","edit_transaction","review_transaction","delete_account","rename_account","reconcile","asset","asset_toggle","delete_asset","recurring","recurring_toggle","delete_recurring","budget","credit_plan","credit_plan_toggle","credit_plan_delete","credit_repay","credit_snapshot","restore_credit","food_purchase","food_eaten","food_group","food_preference","delete_food","category","category_translation","investment_save","run_due"]);
+const LOCAL_FIRST_ACTIONS=new Set(["settings","onboarding_save","payment_rules","point_rewards","point_calendar_set","point_calendar_pending_set","point_reward_correct","edit_transaction","review_transaction","delete_account","rename_account","reconcile","asset","asset_toggle","delete_asset","recurring","recurring_toggle","delete_recurring","budget","credit_plan","credit_plan_toggle","credit_plan_delete","credit_repay","credit_snapshot","restore_credit","food_purchase","food_eaten","food_group","food_preference","delete_food","category","category_translation","investment_save","run_due"]);
 function pendingActionLabel(action,data={}){
-  const labels={settings:m("设置更改","設定変更","Settings change"),onboarding_save:m("新手设置","初期設定","Initial setup"),payment_rules:m("支付规则","支払ルール","Payment rules"),point_rewards:m("积分返还规则","ポイント還元ルール","Points reward rules"),edit_transaction:m("修改账目","取引の編集","Edit transaction"),review_transaction:m("核对账目","取引の確認","Review transaction"),delete_account:m("删除账户","口座の削除","Delete account"),rename_account:m("更改账户称呼","口座名の変更","Rename account"),reconcile:m("核对余额","残高の照合","Reconcile balance"),asset:m("固定资产更改","固定資産の変更","Asset change"),asset_toggle:m("固定资产更改","固定資産の変更","Asset change"),delete_asset:m("删除固定资产","固定資産の削除","Delete asset"),recurring:m("定期账目更改","定期取引の変更","Recurring entry change"),recurring_toggle:m("定期账目更改","定期取引の変更","Recurring entry change"),delete_recurring:m("删除定期账目","定期取引の削除","Delete recurring entry"),budget:m("预算更改","予算の変更","Budget change"),credit_plan:m("信用卡计划更改","カード返済予定の変更","Credit plan change"),credit_plan_toggle:m("信用卡计划更改","カード返済予定の変更","Credit plan change"),credit_plan_delete:m("删除信用卡计划","カード返済予定の削除","Delete credit plan"),credit_repay:m("信用卡还款记录","カード返済記録","Credit repayment"),credit_snapshot:m("额度记录","利用枠の記録","Credit snapshot"),restore_credit:m("恢复额度记录","利用枠の復元","Restore credit snapshot"),food_purchase:m("食品采购记录","食品購入記録","Food purchase"),food_eaten:m("饮食记录","食事記録","Meal record"),food_group:m("食品分类更改","食品分類の変更","Food group change"),food_preference:m("饮食设置更改","食生活設定の変更","Food settings change"),delete_food:m("删除食品记录","食品記録の削除","Delete food record"),category_translation:m("类别名称更改","カテゴリ名の変更","Category name change"),investment_save:m("投资持仓更改","投資保有情報の変更","Investment holding change"),run_due:m("处理到期项目","期日の処理","Process due entries"),agent_reset:m("新对话设置","新しい会話","New conversation")};
+  const labels={settings:m("设置更改","設定変更","Settings change"),onboarding_save:m("新手设置","初期設定","Initial setup"),payment_rules:m("支付规则","支払ルール","Payment rules"),point_rewards:m("积分返还规则","ポイント還元ルール","Points reward rules"),point_calendar_set:m("积分日历校正","ポイントカレンダー修正","Points calendar correction"),point_calendar_pending_set:m("积分待到账计划","ポイント付与予定","Scheduled points"),point_reward_correct:m("积分返还修正","ポイント還元の修正","Correct points reward"),edit_transaction:m("修改账目","取引の編集","Edit transaction"),review_transaction:m("核对账目","取引の確認","Review transaction"),delete_account:m("删除账户","口座の削除","Delete account"),rename_account:m("更改账户称呼","口座名の変更","Rename account"),reconcile:m("核对余额","残高の照合","Reconcile balance"),asset:m("固定资产更改","固定資産の変更","Asset change"),asset_toggle:m("固定资产更改","固定資産の変更","Asset change"),delete_asset:m("删除固定资产","固定資産の削除","Delete asset"),recurring:m("定期账目更改","定期取引の変更","Recurring entry change"),recurring_toggle:m("定期账目更改","定期取引の変更","Recurring entry change"),delete_recurring:m("删除定期账目","定期取引の削除","Delete recurring entry"),budget:m("预算更改","予算の変更","Budget change"),credit_plan:m("信用卡计划更改","カード返済予定の変更","Credit plan change"),credit_plan_toggle:m("信用卡计划更改","カード返済予定の変更","Credit plan change"),credit_plan_delete:m("删除信用卡计划","カード返済予定の削除","Delete credit plan"),credit_repay:m("信用卡还款记录","カード返済記録","Credit repayment"),credit_snapshot:m("额度记录","利用枠の記録","Credit snapshot"),restore_credit:m("恢复额度记录","利用枠の復元","Restore credit snapshot"),food_purchase:m("食品采购记录","食品購入記録","Food purchase"),food_eaten:m("饮食记录","食事記録","Meal record"),food_group:m("食品分类更改","食品分類の変更","Food group change"),food_preference:m("饮食设置更改","食生活設定の変更","Food settings change"),delete_food:m("删除食品记录","食品記録の削除","Delete food record"),category_translation:m("类别名称更改","カテゴリ名の変更","Category name change"),investment_save:m("投资持仓更改","投資保有情報の変更","Investment holding change"),run_due:m("处理到期项目","期日の処理","Process due entries"),agent_reset:m("新对话设置","新しい会話","New conversation")};
   const row=action==="edit_transaction"?findTransactionById(data.id):null;
   return action==="delete_account"&&data.name?labels[action]+" · "+data.name:action==="rename_account"&&data.oldName?labels[action]+" · "+data.oldName+" → "+data.name:action==="edit_transaction"&&row?labels[action]+" · "+row.description:labels[action]||m("账本更改","台帳の変更","Ledger change");
 }
@@ -405,7 +487,7 @@ function applyRenameAccountPreview(item,pending=true,rollback=false){
   for(const rows of [workspace?.repaymentPlans])replaceFields(rows,["card_name","source_name","account_name"]);
   for(const report of [workspace?.balanceSheet,workspace?.reports?.balanceSheet])replaceFields(report?.rows?.filter(row=>!String(row.section||"").includes("固定资产")),["name"]);
   const preferenceSets=[workspace?.preferences,workspace?.preferences?.paymentRules,workspace?.preferences?.profiles];
-  for(const value of preferenceSets){const profiles=Array.isArray(value)?value:Array.isArray(value?.profiles)?value.profiles:null;if(!profiles)continue;for(const profile of profiles){if(profile.payment_method===fromName)profile.payment_method=newName;if(typeof profile.purpose==="string"&&fromName)profile.purpose=profile.purpose.split(fromName).join(newName);if(Array.isArray(profile.account_order))profile.account_order=profile.account_order.map(name=>name===fromName?newName:name);}}
+  for(const value of preferenceSets){const profiles=Array.isArray(value)?value:Array.isArray(value?.profiles)?value.profiles:null;if(!profiles)continue;for(const profile of profiles){if(profile.payment_method===fromName)profile.payment_method=newName;if(typeof profile.purpose==="string"&&fromName)profile.purpose=profile.purpose.split(fromName).join(newName);if(Array.isArray(profile.account_order))profile.account_order=profile.account_order.map(name=>name===fromName?newName:name);if(Array.isArray(profile.account_order_sources))for(const source of profile.account_order_sources)if(String(source?.account_id||"")===accountId)source.account_name=newName;}}
 }
 function applyCreditLiabilityPreview(card,oldDebt,newDebt,effectiveDate){
   if(!card||oldDebt===null||oldDebt===undefined||newDebt===null||newDebt===undefined)return false;
@@ -476,7 +558,7 @@ function applyPendingActionPreview(item,pending=true,rollback=false){
     if(cfg.timeZone){workspace.preferences.timeZone=cfg.timeZone;workspace.preferences.timeZoneConfigured=true;if(cachedBootstrap)cachedBootstrap.timeZone=cfg.timeZone;}
     workspace.settings={...(workspace.settings||{})};if(cfg.baseCurrency)workspace.settings.base_currency=cfg.baseCurrency;if(cfg.billingCycleStartDay)workspace.settings.billing_cycle_start_day=cfg.billingCycleStartDay;
   }else if(action==="payment_rules")workspace.preferences={...(workspace.preferences||{}),paymentRules:deepCopy(data.profiles||[])};
-  else if(action==="point_rewards")workspace.preferences={...(workspace.preferences||{}),pointRewardRules:(data.rules||[]).map(rule=>({payment_account_id:Number(rule.payment_account_id),points_account_id:Number(rule.points_account_id),rate_bps:Number(rule.rate_bps),enabled:true}))};
+  else if(action==="point_rewards")workspace.preferences={...(workspace.preferences||{}),pointRewardRules:(data.rules||[]).map(rule=>({rule_id:String(rule.rule_id||""),payment_account_id:Number(rule.payment_account_id),points_account_id:Number(rule.points_account_id),mode:rule.mode||"rate",rate_bps:Number(rule.rate_bps||0),step_jpy:Number(rule.step_jpy||0),points_per_step:Number(rule.points_per_step||0),timing:rule.timing||"immediate",days_after:Number(rule.days_after||0),monthly_day:Number(rule.monthly_day||0),note:String(rule.note||""),enabled:rule.enabled!==false})),deleteLinkedPointRewards:data.deleteLinkedPointRewards!==false};
   else if(action==="budget"){workspace.settings={...(workspace.settings||{}),monthly_jpy_budget_minor:String(data.total||"0"),savings_goal_jpy:String(data.goal||"0"),["savings_plan:"+(workspace.profit?.start||workspace.date||"")]:JSON.stringify({items:data.items||{}})};}
   else if(action==="credit_snapshot"){
     const card=(workspace.cards||[]).find(row=>String(row.account_id)===previewCardId)
@@ -490,23 +572,23 @@ function applyPendingActionPreview(item,pending=true,rollback=false){
       ||(workspace.cards||[]).find(row=>row.name===previewCardName);
     const sourceName=String(item.preview.sourceName||data.source||""),source=(cachedBootstrap?.accounts||[]).find(row=>row.name===sourceName);
     if(card&&source){
-      const amount=BigInt(parseMinorPreview(data.amount,card.currency)),date=String(data.date||workspace.date||""),digits=Number(card.minor_digits||0);
+      const amount=BigInt(parseMinorPreview(data.amount,card.currency)),date=String(data.date||workspace.date||""),recoveryDate=String(data.recoveryDate||date),digits=Number(card.minor_digits||0);
       if(source.currency===card.currency){
         source.balanceMinor=(BigInt(source.balanceMinor||0)-amount).toString();source.pendingSync=pending;source.pendingActionOpId=pending?item.opId:"";
         const cardAccount=(cachedBootstrap?.accounts||[]).find(row=>String(row.id)===String(card.account_id));if(cardAccount){cardAccount.balanceMinor=(BigInt(cardAccount.balanceMinor||0)-amount).toString();cardAccount.pendingSync=pending;cardAccount.pendingActionOpId=pending?item.opId:"";}
         const cash=(workspace.cash||[]).find(row=>row.account_name===sourceName);if(cash){cash.balance_minor=(BigInt(cash.balance_minor||0)-amount).toString();cash.pendingSync=pending;cash.pendingActionOpId=pending?item.opId:"";}
         const oldDebt=card.debt_estimate_minor;
-        if(card.available_minor!==null&&card.available_minor!==undefined&&(!card.snapshot_date||date>=String(card.snapshot_date))){
+        if(card.available_minor!==null&&card.available_minor!==undefined&&recoveryDate<=String(workspace.date||date)&&(!card.snapshot_date||recoveryDate>String(card.snapshot_date))){
           const limit=BigInt(card.limit_minor||0),available=BigInt(card.available_minor||0),next=available+amount;
           card.available_minor=(next>limit?limit:next).toString();card.debt_estimate_minor=(limit-BigInt(card.available_minor)).toString();
         }
         applyCreditLiabilityPreview(card,oldDebt,card.debt_estimate_minor,date);
         card.pendingSync=pending;card.pendingActionOpId=pending?item.opId:"";
-        const tx={id:"pending-"+item.opId,occurred_on:date,kind:"transfer",amount_minor:amount.toString(),currency:card.currency,currency_minor_digits:digits,minor_digits:digits,description:String(data.description||(`${card.name}信用卡还款`)),account_name:sourceName,account_type:source.type||"",to_account_name:card.name,to_account_type:"credit",to_currency:card.currency,to_amount_minor:amount.toString(),to_minor_digits:digits,balance_effect:"posted",needs_review:"0",pendingSync:pending,pendingActionOpId:pending?item.opId:""};
+        const tx={id:"pending-"+item.opId,occurred_on:date,recovery_date:recoveryDate,kind:"transfer",amount_minor:amount.toString(),currency:card.currency,currency_minor_digits:digits,minor_digits:digits,description:String(data.description||(`${card.name}信用卡还款`)),account_name:sourceName,account_type:source.type||"",to_account_name:card.name,to_account_type:"credit",to_currency:card.currency,to_amount_minor:amount.toString(),to_minor_digits:digits,balance_effect:"posted",needs_review:"0",pendingSync:pending,pendingActionOpId:pending?item.opId:""};
         const upsert=(rows,limit)=>{const values=new Map((rows||[]).map(row=>[String(row.id),row]));values.set(String(tx.id),tx);return [...values.values()].sort((a,b)=>String(b.occurred_on||"").localeCompare(String(a.occurred_on||""))||Number(b.id||0)-Number(a.id||0)).slice(0,limit);};
         workspace.transactions=upsert(workspace.transactions,2000);if(cachedBootstrap)cachedBootstrap.transactions=upsert(cachedBootstrap.transactions,100);if(Array.isArray(ledgerRangeRows))ledgerRangeRows=upsert(ledgerRangeRows,2000);
         const history=workspace.creditHistory||(workspace.creditHistory={}),entry=history[String(card.account_id)]||(history[String(card.account_id)]={snapshots:[],transactions:[]});
-        entry.transactions=[{id:tx.id,occurred_on:date,kind:"transfer",description:tx.description,created_at:new Date().toISOString(),card_amount_minor:amount.toString(),direction:"in",pendingSync:pending,pendingActionOpId:pending?item.opId:""},...(entry.transactions||[])].slice(0,100);
+        entry.transactions=[{id:tx.id,occurred_on:date,recovery_date:recoveryDate,kind:"transfer",description:tx.description,created_at:new Date().toISOString(),card_amount_minor:amount.toString(),direction:"in",pendingSync:pending,pendingActionOpId:pending?item.opId:""},...(entry.transactions||[])].slice(0,100);
       }
     }
   }else if(action==="credit_plan"||action==="credit_plan_toggle"||action==="credit_plan_delete"){
@@ -514,7 +596,7 @@ function applyPendingActionPreview(item,pending=true,rollback=false){
       ||(workspace.cards||[]).find(row=>row.name===previewCardName);
     if(card){
       const current=card.repayment_schedule||{},old=(workspace.repaymentPlans||[]).find(row=>String(row.card_account_id)===String(card.account_id))||{};
-      const next=action==="credit_plan"?{...old,...current,id:old.id||"pending-"+item.opId,card_account_id:card.account_id,card_name:card.name,source_name:String(data.source||""),source_account_id:(cachedBootstrap?.accounts||[]).find(row=>row.name===data.source)?.id||old.source_account_id,currency:card.currency,due_day:Number(String(data.date||workspace.date||"").slice(-2))||1,next_due_date:data.date||workspace.date,due_time:String(data.time||old.due_time||"09:00"),enabled:"1",amount_minor:data.amount?parseMinorPreview(data.amount,card.currency):null,amount_status:data.amount?"pending":null,last_status:data.amount?"本期金额已填写，等待还款日":"等待本期金额或还款日",pendingSync:pending,pendingActionOpId:pending?item.opId:""}:action==="credit_plan_delete"?{...old,...current,enabled:"0",amount_minor:null,amount_status:"cancelled",last_status:"计划已删除",pendingSync:pending,pendingActionOpId:pending?item.opId:""}:{...old,...current,enabled:data.enabled?"1":"0",last_status:data.enabled?"等待本期金额或还款日":"已暂停",pendingSync:pending,pendingActionOpId:pending?item.opId:""};
+      const next=action==="credit_plan"?{...old,...current,id:old.id||"pending-"+item.opId,card_account_id:card.account_id,card_name:card.name,source_name:String(data.source||""),source_account_id:(cachedBootstrap?.accounts||[]).find(row=>row.name===data.source)?.id||old.source_account_id,currency:card.currency,due_day:Number(String(data.date||workspace.date||"").slice(-2))||1,next_due_date:data.date||workspace.date,current_period_date:data.date||workspace.date,current_period_amount_minor:data.amount?parseMinorPreview(data.amount,card.currency):null,current_period_status:data.amount?"not_due":"amount_missing",due_time:String(data.time||old.due_time||"09:00"),recovery_mode:data.recoveryMode||"same_day",recovery_day:Number(data.recoveryDay||1),enabled:"1",amount_minor:data.amount?parseMinorPreview(data.amount,card.currency):null,amount_status:data.amount?"pending":null,last_status:data.amount?"本期金额已填写，等待还款日":"等待本期金额或还款日",pendingSync:pending,pendingActionOpId:pending?item.opId:""}:action==="credit_plan_delete"?{...old,...current,enabled:"0",amount_minor:null,amount_status:"cancelled",last_status:"计划已删除",pendingSync:pending,pendingActionOpId:pending?item.opId:""}:{...old,...current,enabled:data.enabled?"1":"0",last_status:data.enabled?"等待本期金额或还款日":"已暂停",pendingSync:pending,pendingActionOpId:pending?item.opId:""};
       card.repayment_schedule=next;card.pendingSync=pending;card.pendingActionOpId=pending?item.opId:"";
       const plans=workspace.repaymentPlans||(workspace.repaymentPlans=[]),index=plans.findIndex(row=>String(row.card_account_id)===String(card.account_id));if(index>=0)plans[index]=next;else plans.push(next);
     }
@@ -530,7 +612,8 @@ function applyPendingActionPreview(item,pending=true,rollback=false){
       });
       let available=BigInt(selected.available_minor||0);
       for(const tx of history.transactions||[]){
-        const date=String(tx.occurred_on||""),created=String(tx.created_at||""),transactionId=Number(tx.id||0);
+        const date=String(tx.recovery_date||tx.occurred_on||""),created=String(tx.created_at||""),transactionId=Number(tx.id||0);
+        if(tx.recovery_date&&String(tx.recovery_date)>String(tx.occurred_on||"")&&selected.snapshot_type==="manual"&&date===anchorDate)continue;
         if(date<anchorDate||(date===anchorDate&&(created<anchorCreated||(created===anchorCreated&&transactionId<=anchorTx))))continue;
         const amount=BigInt(tx.card_amount_minor||0);
         if(tx.direction==="in"||tx.kind==="income")available+=amount;else available-=amount;
@@ -580,9 +663,19 @@ async function applyPendingAgentPreviews(){
   }
 }
 function applyPendingDeletePreview(item,pending=true,remove=false){
+  if(Array.isArray(item?.rowSnapshots)){
+    for(const snapshot of item.rowSnapshots){
+      if(!snapshot?.rowSnapshot)continue;
+      applyPendingDeletePreview({...item,rowSnapshots:null,data:{...item.data,id:String(snapshot.rowSnapshot.id)},rowSnapshot:snapshot.rowSnapshot,pointRewardDeletePreview:snapshot.pointRewardDeletePreview},pending,remove);
+    }
+    return;
+  }
   if(!item?.rowSnapshot||!item.data?.id)return;
   const target=String(item.data.id),owner=item.ownerId;
   if(owner!==currentUser?.id)return;
+  if(pending&&!item.pointRewardDeletePreview){
+    item.pointRewardDeletePreview=capturePointRewardDeletePreview(target,workspace?.preferences?.deleteLinkedPointRewards!==false);
+  }
   const apply=rows=>{
     if(!Array.isArray(rows))return rows;
     let found=false;
@@ -604,6 +697,67 @@ function applyPendingDeletePreview(item,pending=true,remove=false){
   if(workspace?.transactions)workspace.transactions=apply(workspace.transactions);
   if(cachedBootstrap?.transactions)cachedBootstrap.transactions=apply(cachedBootstrap.transactions).slice(0,100);
   if(Array.isArray(ledgerRangeRows))ledgerRangeRows=apply(ledgerRangeRows);
+  const rewards=item.pointRewardDeletePreview||{};
+  const applySnapshots=(rows,snapshots,shouldRemove)=>{
+    if(!Array.isArray(rows)||!Array.isArray(snapshots)||!snapshots.length)return rows;
+    const ids=new Set(snapshots.map(snapshot=>String(snapshot.row?.id??snapshot.id??"")));
+    if(shouldRemove)return rows.filter(row=>!ids.has(String(row.id)));
+    const next=[...rows];
+    for(const snapshot of [...snapshots].sort((a,b)=>Number(a.index||0)-Number(b.index||0))){
+      const row=snapshot.row||snapshot;
+      if(!row?.id||next.some(existing=>String(existing.id)===String(row.id)))continue;
+      next.splice(Math.min(Math.max(0,Number(snapshot.index)||0),next.length),0,deepCopy(row));
+    }
+    return next;
+  };
+  const hideLinkedRewards=pending||remove;
+  const linked=rewards.linkedTransactions||{};
+  if(workspace?.transactions)workspace.transactions=applySnapshots(workspace.transactions,linked.workspace,hideLinkedRewards);
+  if(cachedBootstrap?.transactions)cachedBootstrap.transactions=applySnapshots(cachedBootstrap.transactions,linked.bootstrap,hideLinkedRewards).slice(0,100);
+  if(Array.isArray(ledgerRangeRows))ledgerRangeRows=applySnapshots(ledgerRangeRows,linked.range,hideLinkedRewards);
+  if(workspace?.pendingPointRewards){
+    if(hideLinkedRewards){
+      workspace.pendingPointRewards=workspace.pendingPointRewards.filter(row=>String(row.purchase_transaction_id)!==target);
+    }else{
+      const next=[...workspace.pendingPointRewards];
+      for(const snapshot of [...(rewards.pendingSchedules||[])].sort((a,b)=>Number(a.index||0)-Number(b.index||0))){
+        const row=snapshot.row||snapshot;
+        const scheduleKey=value=>value?.schedule_kind&&value?.schedule_id?String(value.schedule_kind)+":"+String(value.schedule_id):"purchase:"+String(value?.purchase_transaction_id||"");
+        if(!next.some(existing=>scheduleKey(existing)===scheduleKey(row)))next.splice(Math.min(Math.max(0,Number(snapshot.index)||0),next.length),0,deepCopy(row));
+      }
+      workspace.pendingPointRewards=next;
+    }
+  }
+  if(Array.isArray(workspace?.preferences?.pointRewardWarnings)){
+    const warningSnapshots=rewards.warnings||[];
+    if(hideLinkedRewards){
+      const ids=new Set(warningSnapshots.map(snapshot=>String(snapshot.row?.id??snapshot.id??"")));
+      workspace.preferences.pointRewardWarnings=workspace.preferences.pointRewardWarnings.filter(row=>!ids.has(String(row.id)));
+    }else{
+      const next=[...workspace.preferences.pointRewardWarnings];
+      for(const snapshot of [...warningSnapshots].sort((a,b)=>Number(a.index||0)-Number(b.index||0))){
+        const row=snapshot.row||snapshot;
+        if(!next.some(existing=>String(existing.id)===String(row.id)))next.splice(Math.min(Math.max(0,Number(snapshot.index)||0),next.length),0,deepCopy(row));
+      }
+      workspace.preferences.pointRewardWarnings=next;
+    }
+  }
+}
+function capturePointRewardDeletePreview(target,deleteLinkedRewards){
+  const prefix="auto_point_reward:"+String(target);
+  const capture=(rows,match)=>Array.isArray(rows)?rows.map((row,index)=>match(row)?{index,row:deepCopy(row)}:null).filter(Boolean):[];
+  const isLinked=row=>{const source=String(row?.source||"");return source===prefix||source.startsWith(prefix+":");};
+  const isWarning=row=>String(row?.id)===String(target)||String(row?.transactionId)===String(target)
+    ||(Array.isArray(row?.transactionIds)&&row.transactionIds.some(id=>String(id)===String(target)));
+  return {
+    linkedTransactions:deleteLinkedRewards?{
+      workspace:capture(workspace?.transactions,isLinked),
+      bootstrap:capture(cachedBootstrap?.transactions,isLinked),
+      range:capture(ledgerRangeRows,isLinked),
+    }:{},
+    pendingSchedules:capture(workspace?.pendingPointRewards,row=>String(row?.purchase_transaction_id)===String(target)),
+    warnings:capture(workspace?.preferences?.pointRewardWarnings,isWarning),
+  };
 }
 async function persistPendingDeletePreview(){
   if(!currentUser)return;
@@ -647,32 +801,25 @@ window.onPreparedAgentSynced=async(item,revision)=>{
   ]);
   renderMobile();
 };
-window.onPreparedAgentConflict=async item=>{
+async function removePreparedAgentPreview(item){
   if(currentUser?.id!==item.ownerId)return;
   const baseline=item.baseline;
-  if(baseline){
-    if(workspace){for(const key of Object.keys(item.preview||{}))if(!["accounts","transactions"].includes(key)&&!baseline.workspaceKeys?.includes(key))delete workspace[key];Object.assign(workspace,deepCopy(baseline.workspace||{}));}
-    if(cachedBootstrap)cachedBootstrap.accounts=deepCopy(baseline.accounts||[]);
-    const ids=new Set((item.preview?.transactions||[]).map(row=>String(row.id)));
-    if(workspace)workspace.transactions=(workspace.transactions||[]).filter(row=>!ids.has(String(row.id)));
-    if(cachedBootstrap)cachedBootstrap.transactions=(cachedBootstrap.transactions||[]).filter(row=>!ids.has(String(row.id)));
-  }
-  await Promise.allSettled([workspace?cacheSet("workspace:"+item.ownerId,workspace):Promise.resolve(),cachedBootstrap?cacheSet("bootstrap:"+item.ownerId,cachedBootstrap):Promise.resolve()]);
-  await loadWorkspace(true);
-};
-window.onDiscardPreparedAgent=async item=>{
-  if(currentUser?.id!==item.ownerId)return;
-  const baseline=item.baseline;
-  if(baseline){
+  const ownsPreview=row=>row.pendingAgentOpId===item.opId;
+  const hasPreview=[workspace?.transactions,cachedBootstrap?.transactions].some(rows=>(rows||[]).some(ownsPreview));
+  if(baseline&&hasPreview&&String(workspace?.revision||"")===String(item.data?.baseRevision||"")){
     if(workspace){for(const key of Object.keys(item.preview||{}))if(!["accounts","transactions"].includes(key)&&!baseline.workspaceKeys?.includes(key))delete workspace[key];Object.assign(workspace,deepCopy(baseline.workspace||{}));}
     if(cachedBootstrap)cachedBootstrap.accounts=deepCopy(baseline.accounts||[]);
   }
-  const ids=new Set((item.preview?.transactions||[]).map(row=>String(row.id)));
-  if(workspace)workspace.transactions=(workspace.transactions||[]).filter(row=>!ids.has(String(row.id)));
-  if(cachedBootstrap)cachedBootstrap.transactions=(cachedBootstrap.transactions||[]).filter(row=>!ids.has(String(row.id)));
-  await Promise.allSettled([workspace?cacheSet("workspace:"+item.ownerId,workspace):Promise.resolve(),cachedBootstrap?cacheSet("bootstrap:"+item.ownerId,cachedBootstrap):Promise.resolve()]);
+  if(workspace)workspace.transactions=(workspace.transactions||[]).filter(row=>!ownsPreview(row));
+  if(cachedBootstrap)cachedBootstrap.transactions=(cachedBootstrap.transactions||[]).filter(row=>!ownsPreview(row));
+  if(ledgerRangeRows)ledgerRangeRows=ledgerRangeRows.filter(row=>!ownsPreview(row));
+  await Promise.allSettled([persistPendingDeletePreview(),cacheSet("workspace-meta:"+item.ownerId,null)]);
+  if(currentUser?.id!==item.ownerId)return;
   renderMobile();
-};
+  await refreshLedgerViews();
+}
+window.onPreparedAgentConflict=item=>removePreparedAgentPreview(item).catch(()=>{});
+window.onDiscardPreparedAgent=item=>removePreparedAgentPreview(item).catch(()=>{});
 window.onPendingActionDispatched=async item=>{
   applyPendingActionPreview(item,true);
   await persistPendingActionPreview();
@@ -680,8 +827,33 @@ window.onPendingActionDispatched=async item=>{
   await renderOutbox();
 };
 window.onPendingActionFinished=async(item,succeeded,message="",result={})=>{
-  if(!succeeded)applyPendingActionPreview(item,false,true);
+  const isPointCalendarAction=["point_calendar_set","point_calendar_pending_set","point_reward_correct"].includes(item?.action);
+  if(!succeeded){
+    if(item?.action==="payment_rules"){
+      paymentRulesDraftDirty=true;
+      if(/其他设备更新|別の端末で更新|changed on another device|payment preferences/i.test(String(message)))paymentRulesConflict=true;
+    }
+    if(item?.action==="point_rewards"){
+      pointRewardsDraftDirty=true;
+      if(/其他设备更新|別の端末で更新|changed on another device|point reward rules/i.test(String(message)))pointRewardsConflict=true;
+    }
+    applyPendingActionPreview(item,false,true);
+  }
   else{
+    if(item?.action==="payment_rules"){
+      const revision=String(result?.revision||"");
+      if(workspace?.preferences&&revision)workspace.preferences.paymentRevision=revision;
+      paymentRulesDraftRevision=revision||paymentRulesDraftRevision;
+      if(Number(item.preview?.data?._draftGeneration)===paymentRulesDraftGeneration){paymentRulesDraftDirty=false;paymentRulesConflict=false;}
+      else paymentRulesDraftDirty=true;
+    }
+    if(item?.action==="point_rewards"){
+      const revision=String(result?.revision||"");
+      if(workspace?.preferences&&revision)workspace.preferences.pointRewardRevision=revision;
+      pointRewardsDraftRevision=revision||pointRewardsDraftRevision;
+      if(Number(item.preview?.data?._draftGeneration)===pointRewardsDraftGeneration){pointRewardsDraftDirty=false;pointRewardsConflict=false;}
+      else pointRewardsDraftDirty=true;
+    }
     if(item.action==="rename_account")applyPendingActionPreview(item,false,false);
     if(item.action==="credit_plan"){
       const card=(workspace?.cards||[]).find(row=>String(row.account_id)===String(item.preview?.data?.cardAccountId||item.preview?.data?.accountId||""));
@@ -722,6 +894,7 @@ window.onPendingActionFinished=async(item,succeeded,message="",result={})=>{
     for(const row of [...(workspace?.assets||[]),...(workspace?.recurring||[])])if(row.pendingSync&&(String(row.id)===targetId||String(row.id)===prefix))delete row.pendingSync;
   }
   await persistPendingActionPreview();
+  if(isPointCalendarAction)refreshPointCalendarAfterChange();
   renderMobile();
   if(!succeeded&&navigator.onLine&&serverReachable)await loadWorkspace(true);
 };
@@ -734,11 +907,14 @@ window.onLocalQueueChanged=async item=>{
 };
 window.onLocalQueueSynced=item=>{
   if(item?.type==="transaction")applyQueuedTransaction(item,false);
+  if(item?.type==="pending_action"&&["point_calendar_set","point_calendar_pending_set","point_reward_correct"].includes(item.action))refreshPointCalendarAfterChange();
   if(workspace&&currentUser)void cacheSet("workspace:"+currentUser.id,workspace);
   renderMobile();
 };
 async function loadWorkspace(force=false) {
   if(!currentUser||!idb)return;
+  if(selectedPage==="more"&&moreTab==="rules")capturePaymentRulesDraft();
+  if(selectedPage==="more"&&moreTab==="points")capturePointRewardsDraft();
   const owner=currentUser.id;
   const epoch=workspaceEpoch;
   if(workspaceLoading?.owner===owner&&workspaceLoading.epoch===epoch){
@@ -761,7 +937,7 @@ async function loadWorkspace(force=false) {
           &&Array.isArray(cachedBase.accounts)&&Array.isArray(cachedBase.categories));
         if(currentUser?.id===owner&&workspaceEpoch===epoch&&valid){
           workspace=cached;workspaceOwner=owner;cachedBootstrap=cachedBase;cacheMeta=meta||null;
-          await applyPendingAgentPreviews();renderMobile();
+          await applyPendingAgentPreviews();syncPaymentRulesDraftFromWorkspace(workspace);syncPointRewardsDraftFromWorkspace(workspace);renderMobile();
         }
       }catch{}
     }else{
@@ -790,6 +966,7 @@ async function loadWorkspace(force=false) {
         const currentConfigRevision=String(version?.configRevision??version?.revision??"");
         const cachedMatches=Boolean(version?.revision&&currentServerDate&&currentConfigRevision
           &&workspace&&workspaceOwner===owner&&cachedBootstrap?.user?.id===owner
+          &&workspace.pointCalendars&&typeof workspace.pointCalendars==="object"
           &&String(workspace.revision||"")===String(version.revision)
           &&cacheMeta?.format===WORKSPACE_CACHE_FORMAT
           &&String(cacheMeta.revision||"")===String(version.revision)
@@ -799,8 +976,12 @@ async function loadWorkspace(force=false) {
         if(cachedMatches){
           workspaceError="";
           await applyPendingAgentPreviews();
+          syncPaymentRulesDraftFromWorkspace(workspace);
+          syncPointRewardsDraftFromWorkspace(workspace);
           if(currentUser?.id!==owner||workspaceEpoch!==epoch)return;
+          const ruleFocus=captureRuleEditorFocus();
           await renderAll();
+          restoreRuleEditorFocus(ruleFocus);
           continue;
         }
         const data=await readLedger("/api/workspace?includeBootstrap=1&lang="+language+(date?"&asOf="+encodeURIComponent(date):""),{signal:controller.signal});
@@ -808,15 +989,20 @@ async function loadWorkspace(force=false) {
         if(request.again||language!==currentLanguage||date!==reportDate){request.again=true;continue;}
         const {bootstrap,...snapshot}=data;
         if(!bootstrap||bootstrap.user?.id!==owner||!snapshot.revision)throw new Error(m("账本响应不完整，请重试刷新。","台帳の応答が不完全です。再度更新してください。","The ledger response is incomplete. Please refresh again."));
+        if(String(workspace?.revision||"")!==String(snapshot.revision||"")){pointCalendarData=null;pointCalendarErrorKey="";}
         workspace=snapshot;workspaceOwner=owner;cachedBootstrap=bootstrap;workspaceError="";
         cacheMeta={format:WORKSPACE_CACHE_FORMAT,revision:String(snapshot.revision),configRevision:String(version?.configRevision??version?.revision??""),serverDate:String(bootstrap.serverDate||""),language,reportDate:date};
         await applyPendingAgentPreviews();
+        syncPaymentRulesDraftFromWorkspace(workspace);
+        syncPointRewardsDraftFromWorkspace(workspace);
         await Promise.allSettled([
           cacheSet("workspace:"+owner,snapshot),cacheSet("bootstrap:"+owner,bootstrap),
           cacheSet("workspace-meta:"+owner,cacheMeta),
         ]);
         if(currentUser?.id!==owner||workspaceEpoch!==epoch)return;
+        const ruleFocus=captureRuleEditorFocus();
         await renderAll();
+        restoreRuleEditorFocus(ruleFocus);
       }catch(error){
         if(currentUser?.id!==owner||workspaceEpoch!==epoch)return;
         if(request.again)continue;
@@ -835,7 +1021,10 @@ async function loadWorkspace(force=false) {
     if(workspace&&workspaceOwner===owner&&!workspaceError&&navigator.onLine)void syncQueue();
     if(selectedPage==="investment")void refreshInvestmentQuotes();
   }
-  })().finally(()=>{if(workspaceLoading===request)workspaceLoading=null;});
+  })().finally(()=>{
+    if(workspaceLoading===request)workspaceLoading=null;
+    if(selectedPage==="more"&&moreTab==="points"&&workspace&&!workspace.pointCalendars)renderModule("points");
+  });
   return request.promise;
 }
 async function refreshLedgerViews() {
@@ -1552,15 +1741,31 @@ function renderBackupWarning() {
     else if(/内部错误|联系管理员/.test(status))kind="internal_error";
     else if(/备份未完成|上传失败|上传暂时失败|同步失败/.test(status))kind="provider_error";
   }
-  if(!status||!["reauthorize","internal_error","conflict","provider_error","temporary"].includes(kind)){
-    root.classList.add("hidden");return;
+  if(status&&["reauthorize","internal_error","conflict","provider_error","temporary"].includes(kind)){
+    const item=document.createElement("div");item.className="github-backup-warning-item";
+    const message=document.createElement("span");message.className="github-backup-warning-message";message.textContent=status;item.append(message);
+    if(kind==="reauthorize"){
+      const action=document.createElement("button");action.type="button";action.className="text-button";action.dataset.action="backup-warning-reauthorize";
+      action.textContent=m("重新授权","再認証","Reauthorize");item.append(action);
+    }else{
+      const action=document.createElement("button");action.type="button";action.className="text-button";action.dataset.action="open-backup-settings";
+      action.textContent=m("查看备份","バックアップを確認","View backups");item.append(action);
+    }
+    root.append(item);
   }
-  const message=document.createElement("span");message.className="github-backup-warning-message";message.textContent=status;root.append(message);
-  if(kind==="reauthorize"){
-    const action=document.createElement("button");action.type="button";action.className="text-button";action.dataset.action="backup-warning-reauthorize";
-    action.textContent=m("重新授权","再認証","Reauthorize");root.append(action);
+  for(const warning of Array.isArray(preferences.pointRewardWarnings)?preferences.pointRewardWarnings:[]){
+    const transactionId=warning?.transactionIds?.[0],transaction=(workspace?.transactions||[]).find(row=>String(row.id)===String(transactionId));
+    const row=document.createElement("div");row.className="github-backup-warning-item point-reward-warning-item";
+    const message=document.createElement("span");message.className="github-backup-warning-message";
+    const date=String(transaction?.occurred_on||"");
+    const description=String(transaction?.description||m("账目","取引","Transaction"));
+    const account=String(transaction?.account_name||"");
+    message.textContent=[m("积分返还需要修正","ポイント還元の修正が必要です","Points reward needs correction"),date,description,account,warning?.message||""].filter(Boolean).join(" · ");
+    const action=document.createElement("button");action.type="button";action.className="text-button point-reward-warning-action";
+    action.dataset.action="point-reward-correct";action.dataset.id=String(warning?.id||transactionId||"");
+    action.textContent=m("点击此处进行修正","ここをクリックして修正","Click here to correct");row.append(message,action);root.append(row);
   }
-  root.classList.remove("hidden");
+  root.classList.toggle("hidden",!root.childElementCount);
 }
 function metric(label,value,extra="",cls="") {
   return '<article class="metric '+cls+'"><span>'+label+'</span><strong>'+value+'</strong>'+(extra?'<small>'+extra+'</small>':"")+'</article>';
@@ -1621,12 +1826,25 @@ function transactionDisplayDescription(row){
   const digits=Number(card.minor_digits||0),previousText=money(previousAvailable,currency,digits).replace(new RegExp("\\s*"+currency+"$"),"");
   return "信用卡额度盘点调整：可用额度 "+previousText+" → "+money(current.available_minor,currency,digits);
 }
+function transactionSelectable(row){
+  const source=String(row?.source||"");
+  return !!row&&!row.pendingDelete&&!row.pendingSync
+    &&!source.startsWith("auto_point_reward:")
+    &&!source.startsWith("point-calendar-adjustment:");
+}
 function txCard(row) {
   const arrow=row.kind==="income"?"↙":row.kind==="transfer"?"⇄":"↗";
   const account=row.kind==="transfer"?(row.account_name||"")+" → "+(row.to_account_name||""):row.account_name||m("备查","メモ","Memo");
   const sign=row.kind==="income"?"+":row.kind==="expense"?"−":"";
   const syncLabel=row.pendingDelete?(row.pendingDeleteDispatched?m("云端删除处理中","クラウドで削除中","Deletion processing in cloud"):row.pendingDeleteSending?m("正在确认云端接收状态","クラウドの受付状態を確認中","Checking whether the cloud accepted it"):m("待删除 · 可撤销","削除待ち・取り消し可能","Pending deletion · undo available")):row.pendingSync?(row.conflict?m("同步冲突，待核对","同期競合・確認待ち","Sync conflict"):m("云端同步中","クラウド同期中","Syncing to cloud")):"";
-  return '<button class="transaction-card'+(row.pendingDelete?' pending-delete':'')+'" data-action="tx-detail" data-id="'+e(row.id)+'"><span class="transaction-icon kind-'+e(row.kind)+'">'+arrow+'</span><span class="transaction-description"><strong>'+e(transactionDisplayDescription(row))+'</strong><small>'+e(row.category_name||t(row.kind))+' · '+e(account)+'</small><time>'+e(row.occurred_on)+(row.needs_review&&row.needs_review!=="0"?" · "+t("review"):"")+(syncLabel?" · "+syncLabel:"")+'</time></span><span class="transaction-amount kind-'+e(row.kind)+'">'+sign+money(row.amount_minor,row.currency,row.currency_minor_digits||row.minor_digits)+'</span></button>';
+  const selectable=transactionSelectable(row),selected=selectedLedgerIds.has(String(row.id));
+  const selectionAction=ledgerSelectionMode?(selectable?' data-action="ledger-selection-item"':' disabled aria-disabled="true"'):' data-action="tx-detail"';
+  const card='<button type="button" class="transaction-card'+(row.pendingDelete?' pending-delete':'')+'"'+selectionAction+' data-id="'+e(row.id)+'"'+(ledgerSelectionMode?' aria-pressed="'+(selected?'true':'false')+'"':'')+'><span class="transaction-icon kind-'+e(row.kind)+'">'+arrow+'</span><span class="transaction-description"><strong>'+e(transactionDisplayDescription(row))+'</strong><small>'+e(row.category_name||t(row.kind))+' · '+e(account)+'</small><time>'+e(row.occurred_on)+(row.needs_review&&row.needs_review!=="0"?" · "+t("review"):"")+(syncLabel?" · "+syncLabel:"")+'</time></span><span class="transaction-amount kind-'+e(row.kind)+'">'+sign+money(row.amount_minor,row.currency,row.currency_minor_digits||row.minor_digits)+'</span></button>';
+  if(!ledgerSelectionMode)return card;
+  const selector=selectable
+    ?'<input class="transaction-select-check" type="checkbox" data-action="ledger-selection-item" data-id="'+e(String(row.id))+'" aria-label="'+e(m("选择这笔账目","この取引を選択","Select this entry"))+'" '+(selected?"checked":"")+'>'
+    :'<span class="transaction-select-spacer" aria-hidden="true"></span>';
+  return '<div class="transaction-select-row'+(selectable?(selected?" selected":""):" unavailable")+'"'+(selectable?' data-action="ledger-selection-item" data-id="'+e(String(row.id))+'"':'')+'>'+selector+card+'</div>';
 }
 function findTransactionById(id) {
   for (const rows of [workspace?.transactions, ledgerRangeRows, cachedBootstrap?.transactions]) {
@@ -1636,12 +1854,38 @@ function findTransactionById(id) {
   }
   return null;
 }
-function renderMobileTransactions() {
-  const node=$("#ledgerList");if(!node)return;
+function visibleLedgerTransactions(){
   let rows=(ledgerRangeRows&&($("#historyStart").value||$("#historyEnd").value)?ledgerRangeRows:null)||workspace?.transactions||cachedBootstrap?.transactions||[];
   const query=$("#historySearch").value.trim().toLocaleLowerCase(),start=$("#historyStart").value,end=$("#historyEnd").value;
-  rows=rows.filter(row=>(!start||row.occurred_on>=start)&&(!end||row.occurred_on<=end)&&(!query||[row.description,row.account_name,row.to_account_name,row.category_name,row.amount_minor].join(" ").toLocaleLowerCase().includes(query)));
+  const transactionId=/^#(\d+)$/.exec(query)?.[1];
+  return rows.filter(row=>(!start||row.occurred_on>=start)&&(!end||row.occurred_on<=end)&&(!query||(transactionId?String(row.id)===transactionId:[row.description,row.account_name,row.to_account_name,row.category_name,row.amount_minor].join(" ").toLocaleLowerCase().includes(query))));
+}
+function renderLedgerSelectionToolbar(rows){
+  const heading=$(".history-panel .section-heading");if(!heading)return;
+  let toolbar=$("#ledgerSelectionToolbar");
+  if(!toolbar){toolbar=document.createElement("div");toolbar.id="ledgerSelectionToolbar";toolbar.className="ledger-selection-toolbar";heading.append(toolbar);}
+  if(!ledgerSelectionMode){
+    toolbar.innerHTML=b("ledger-selection-mode",m("多选","複数選択","Select"),"","button secondary ledger-selection-toggle");
+    return;
+  }
+  const selectableCount=rows.filter(transactionSelectable).length;
+  const deleteDisabled=selectedLedgerIds.size===0;
+  toolbar.innerHTML='<span class="ledger-selection-count">'+m("已选 "+selectedLedgerIds.size,"選択 "+selectedLedgerIds.size,"Selected "+selectedLedgerIds.size)+'</span>'+
+    '<button type="button" class="button danger-text ledger-selection-small" data-action="ledger-selection-delete" '+(deleteDisabled?"disabled":"")+'>'+m("删除","削除","Delete")+'</button>'+
+    '<button type="button" class="button text-button ledger-selection-small" data-action="ledger-selection-cancel">'+m("取消","キャンセル","Cancel")+'</button>'+
+    '<button type="button" class="button secondary ledger-selection-small" data-action="ledger-selection-all">'+m("全选","すべて","All")+'</button>';
+  toolbar.setAttribute("aria-label",m("批量删除账目","取引の一括削除","Batch delete entries"));
+  toolbar.dataset.selectableCount=String(selectableCount);
+}
+function renderMobileTransactions() {
+  const node=$("#ledgerList");if(!node)return;
+  const rows=visibleLedgerTransactions();
+  if(ledgerSelectionMode){
+    const available=new Set(rows.filter(transactionSelectable).map(row=>String(row.id)));
+    for(const id of selectedLedgerIds)if(!available.has(id))selectedLedgerIds.delete(id);
+  }
   const transactionCount=$("#transactionCount");if(transactionCount)transactionCount.textContent=rows.length+"";
+  renderLedgerSelectionToolbar(rows);
   node.innerHTML=rows.map(txCard).join("")||empty(t("noTransactions"));
   const historyHint=$(".history-panel .section-heading p");
   if(historyHint){historyHint.removeAttribute("data-i18n");historyHint.textContent=m("按日期、账户或说明查找最近2000条记录","最近2000件を日付・口座・内容で検索","Search the latest 2,000 entries by date, account or description");}
@@ -1654,9 +1898,32 @@ function renderAssetTabs() {
 }
 function renderCredits() {
   const cards=workspace?.cards||[];
+  const repaymentStatusLabel=status=>({
+    amount_missing:m("待填写","入力待ち","Amount needed"),
+    not_due:m("未到期","期日前","Not due"),
+    due:m("等待后台处理","バックグラウンド処理待ち","Waiting for background check"),
+    insufficient:m("余额不足，未自动记账","残高不足のため未記帳","Not posted: source balance is insufficient"),
+    account_invalid:m("账户设置不匹配，未自动记账","口座設定が一致しないため未記帳","Not posted: account settings do not match"),
+    account_not_open:m("账户期初晚于还款日，未自动记账","口座開始日が返済日より後のため未記帳","Not posted: account opens after the due date"),
+    partial_payment:m("当日已有部分还款，未自动补差；请核对","当日に一部返済があるため差額は未記帳。確認してください","Partial repayment exists; no automatic top-up was posted. Please review"),
+    posted:m("已记账","記帳済み","Posted"),
+    missed:m("逾期未记","期限超過・未記帳","Missed"),
+    paused:m("计划已暂停","予定を一時停止","Plan paused"),
+  }[status]||m("待设置","未設定","Not set"));
+  const repaymentSummary=card=>{
+    const plan=card.repayment_schedule;
+    if(!plan)return '<div class="credit-details"><span>'+m("当期应还","当月返済額","Current amount due")+'<b>—</b></span><span>'+m("状态","状態","Status")+'<b>'+m("待设置","未設定","Not set")+'</b></span></div>';
+    const amount=plan.current_period_amount_minor;
+    const amountText=amount===null||amount===undefined?m("待填写","入力待ち","Amount needed"):(hiddenAmounts?"••••":money(amount,card.currency,card.minor_digits));
+    const dueDate=plan.current_period_date||plan.next_due_date||"—";
+    const previous=plan.previous_period;
+    const previousLine=previous&&["posted","missed"].includes(previous.status)
+      ?'<p>'+m("上期","前期","Previous period")+' · '+e(previous.due_date)+' · '+m("应还","返済額","Due")+' '+(hiddenAmounts?"••••":money(previous.amount_minor,card.currency,card.minor_digits))+' · '+repaymentStatusLabel(previous.status)+'</p>':"";
+    return '<div class="credit-details"><span>'+m("当期应还","当月返済額","Current amount due")+'<b>'+amountText+'</b></span><span>'+m("还款日 / 状态","返済日 / 状態","Due date / status")+'<b>'+e(dueDate)+' · '+repaymentStatusLabel(plan.current_period_status)+'</b></span></div>'+previousLine;
+  };
   $("#creditPanel").innerHTML='<div class="section-heading"><h2>'+m("信用卡管理","カード管理","Credit cards")+'</h2>'+b("add-card",icon("plus"),"","icon-button")+'</div>'+
     '<p class="fineprint">'+m("欠款为额度差额估算，不代表当月账单。还款仅记录转账，不操作银行。","債務は利用枠の差による目安です。返済は台帳内の振替のみです。","Debt is an estimate from credit availability. Repayments only record ledger transfers.")+'</p>'+
-    (cards.map((card,i)=>'<article class="credit-card credit-'+i%3+'"><div class="spread"><h3>'+e(card.name)+'</h3>'+icon("card")+'</div><span>'+m("当前可用额度","利用可能額","Available credit")+'</span><strong>'+ (card.available_minor===null?"—":money(card.available_minor,card.currency,card.minor_digits))+'</strong><div class="credit-details"><span>'+m("总额度","利用限度額","Total limit")+'<b>'+(card.limit_minor===null?"—":money(card.limit_minor,card.currency,card.minor_digits))+'</b></span><span>'+m("欠款估算","債務の目安","Estimated debt")+'<b>'+(card.debt_estimate_minor===null?"—":money(card.debt_estimate_minor,card.currency,card.minor_digits))+'</b></span></div><p>'+m("快照","スナップショット","Snapshot")+' '+e(hiddenAmounts?"••••":card.snapshot_date||"—")+'</p>'+(card.pendingSync?'<p class="fineprint" role="status">'+m("已先在本机更新，正在后台同步云端。","端末に先に反映しました。クラウドへ同期中です。","Updated on this device first; syncing to cloud in the background.")+'</p>':'')+'<div class="button-row">'+b("account-rename",m("更改称呼","口座名を変更","Rename"),card.account_id)+b("credit-snapshot",m("录入快照","枠を入力","Snapshot"),card.account_id)+b("credit-repay",m("还款","返済","Repay"),card.account_id)+b("credit-history",m("恢复额度快照","枠履歴を復元","Restore snapshot"),card.account_id)+b("credit-plan",m("应还计划","返済予定","Due plan"),card.account_id)+(card.repayment_schedule&&card.repayment_schedule.last_status!=="计划已删除"?b("credit-plan-delete",m("删除计划","予定を削除","Delete plan"),card.account_id,"button danger-text"):"")+'</div></article>').join("")||empty(m("先登记一张信用卡","カードを追加してください","Add your first credit card")));
+    (cards.map((card,i)=>'<article class="credit-card credit-'+i%3+'"><div class="spread"><h3>'+e(card.name)+'</h3>'+icon("card")+'</div><span>'+m("当前可用额度","利用可能額","Available credit")+'</span><strong>'+ (card.available_minor===null?"—":money(card.available_minor,card.currency,card.minor_digits))+'</strong><div class="credit-details"><span>'+m("总额度","利用限度額","Total limit")+'<b>'+(card.limit_minor===null?"—":money(card.limit_minor,card.currency,card.minor_digits))+'</b></span><span>'+m("欠款估算","債務の目安","Estimated debt")+'<b>'+(card.debt_estimate_minor===null?"—":money(card.debt_estimate_minor,card.currency,card.minor_digits))+'</b></span></div>'+repaymentSummary(card)+'<p>'+m("快照","スナップショット","Snapshot")+' '+e(hiddenAmounts?"••••":card.snapshot_date||"—")+'</p>'+(card.pendingSync?'<p class="fineprint" role="status">'+m("已先在本机更新，正在后台同步云端。","端末に先に反映しました。クラウドへ同期中です。","Updated on this device first; syncing to cloud in the background.")+'</p>':'')+'<div class="button-row">'+b("account-rename",m("更改称呼","口座名を変更","Rename"),card.account_id)+b("credit-snapshot",m("录入快照","枠を入力","Snapshot"),card.account_id)+b("credit-repay",m("还款","返済","Repay"),card.account_id)+b("credit-history",m("恢复额度快照","枠履歴を復元","Restore snapshot"),card.account_id)+b("credit-plan",m("应还计划","返済予定","Due plan"),card.account_id)+(card.repayment_schedule&&card.repayment_schedule.last_status!=="计划已删除"?b("credit-plan-delete",m("删除计划","予定を削除","Delete plan"),card.account_id,"button danger-text"):"")+'</div></article>').join("")||empty(m("先登记一张信用卡","カードを追加してください","Add your first credit card")));
   const inactivePlanIds=new Set(cards.filter(card=>card.repayment_schedule&&card.repayment_schedule.enabled!=="1").map(card=>String(card.account_id)));
   if(inactivePlanIds.size)for(const button of $("#creditPanel").querySelectorAll('[data-action="credit-plan"]'))if(inactivePlanIds.has(String(button.dataset.id)))button.remove();
   for(const button of $("#creditPanel").querySelectorAll('[data-action="credit-plan-delete"]')){
@@ -1809,7 +2076,7 @@ function favoriteCatalog(){return [
 ];}
 function getFavorites(){const key="hh-mobile-favorites:"+(currentUser?.id||"guest");const defaults=["ledger","assets","finance"];try{const stored=localStorage.getItem(key);const values=stored===null?defaults:JSON.parse(stored);const allowed=new Set(favoriteCatalog().map(item=>item.id));return Array.isArray(values)?[...new Set(values.map(id=>["budget","reports"].includes(id)?"finance":["backup","categories"].includes(id)?"settings":id).filter(id=>allowed.has(id)))].slice(0,8):defaults;}catch{return defaults;}}
 function saveFavorites(values){localStorage.setItem("hh-mobile-favorites:"+(currentUser?.id||"guest"),JSON.stringify(values));}
-function openFavorite(id){if(["home","entry","ledger","investment","assets"].includes(id)){navigate(id);return;}navigate("more");if(id==="rules")paymentRulesDraft=deepCopy(workspace?.preferences?.paymentRules||[]);if(id==="points")pointRewardsDraft=deepCopy(workspace?.preferences?.pointRewardRules||[]);if(["backup","categories","settings"].includes(id)){settingsTab=id==="backup"?"backup":id==="categories"?"categories":"general";moreTab="settings";}else moreTab=id;renderMore();}
+function openFavorite(id){if(["home","entry","ledger","investment","assets"].includes(id)){navigate(id);return;}navigate("more");if(id==="rules"){paymentRulesDraft=deepCopy(workspace?.preferences?.paymentRules||[]);paymentRulesDraftRevision=String(workspace?.preferences?.paymentRevision||"");paymentRulesDraftDirty=false;paymentRulesConflict=false;paymentRulesActiveIndex=0;}if(id==="points"){pointRewardsDraft=deepCopy(workspace?.preferences?.pointRewardRules||[]);pointRewardsDraftDirty=false;pointRewardsDraftRevision=String(workspace?.preferences?.pointRewardRevision||"");pointRewardsConflict=false;pointRewardsActiveIndex=0;deleteLinkedPointRewardsDraft=workspace?.preferences?.deleteLinkedPointRewards!==false;}if(["backup","categories","settings"].includes(id)){settingsTab=id==="backup"?"backup":id==="categories"?"categories":"general";moreTab="settings";}else moreTab=id;renderMore();}
 function moduleHeader(id) {
   const item=modules().find(row=>row[0]===id);
   return '<div class="module-header">'+b("module-back",m("‹ 更多","‹ その他","‹ More"),"","text-button accent")+'<h2>'+e(item?.[2]||"")+'</h2></div>';
@@ -1836,12 +2103,192 @@ function generalSettingsContent(){
   const regionPanel='<form id="regionSettingsForm" class="profile-editor"><h3>'+m("所在地区","所在地域","Region")+'</h3><label class="field"><span>'+m("当地日期和时间","現地の日付と時刻","Local date and time")+'</span><select id="regionTimeZoneSelect" required>'+regionTimeZoneOptions(timeZone,!timeZone)+'</select></label><p class="fineprint">'+m("用于账单日期、自动还款和“今天/昨天”等日期判断。按该地区实际时间运行，夏令时会自动调整。更改地区不会修改已记账日期。","明細の日付、自動返済、「今日／昨日」などの判定に使います。選択した地域の時刻で動作し、夏時間も自動調整します。過去の取引日は変更しません。","Used for entry dates, automatic repayments, and words like today or yesterday. Schedules use this region's local clock and adjust for daylight saving time. Existing entry dates will not change.")+'</p><div class="button-row"><button class="button primary" type="submit">'+m("保存设置","設定を保存","Save settings")+'</button></div></form>';
   return '<div class="settings-general-grid">'+appearanceSettingsHtml(currentMode)+languagePanel+currencyPanel+regionPanel+'</div>';
 }
+function currentPointCalendarKey(){return pointCalendarAccountId&&pointCalendarMonth?pointCalendarAccountId+"|"+pointCalendarMonth:"";}
+function pointCalendarMonthTitle(year,month){
+  const date=new Date(Date.UTC(year,month-1,1));
+  if(currentLanguage==="en-US")return new Intl.DateTimeFormat("en-US",{month:"short",year:"numeric",timeZone:"UTC"}).format(date);
+  return year+m("年","年","")+month+m("月","月","");
+}
+function pointCalendarDayData(data,iso){
+  const monthData=data?.months?.find(item=>iso>=item.start_date&&iso<=item.end_date);
+  return monthData?.days?.[iso]||data?.days?.[iso]||{};
+}
+function pointCalendarMonthHtml(w,account,data,monthData){
+  const year=Number(monthData.year),month=Number(monthData.month);
+  const first=new Date(Date.UTC(year,month-1,1)),offset=first.getUTCDay(),daysInMonth=new Date(Date.UTC(year,month,0)).getUTCDate();
+  const cellCount=Math.ceil((offset+daysInMonth)/7)*7,today=pointCalendarCurrentDate();
+  pointCalendarTodayKey=today;
+  const weekdays=currentLanguage==="en-US"?["S","M","T","W","T","F","S"]:currentLanguage==="ja-JP"?["日","月","火","水","木","金","土"]:["日","一","二","三","四","五","六"];
+  const cells=Array.from({length:cellCount},(_,index)=>{
+    const day=index-offset+1;
+    if(day<1||day>daysInMonth)return '<span class="point-calendar-day blank" aria-hidden="true"></span>';
+    const date=new Date(Date.UTC(year,month-1,day)),iso=date.toISOString().slice(0,10),dayData=pointCalendarDayData(data,iso),earned=String(dayData.earned_minor||"0"),pending=String(dayData.pending_minor||"0");
+    const classes=["point-calendar-day",earned!=="0"?"earned":"",pending!=="0"?"pending":"",iso>today&&pending!=="0"?"scheduled-editable":""].filter(Boolean).join(" ");
+    const earnedHtml=earned!=="0"?'<span class="point-calendar-earned">+'+money(earned,"JPY",0,"points")+'</span>':"";
+    const pendingHtml=pending!=="0"?'<span class="point-calendar-pending">'+m("待","予","Due")+" +"+money(pending,"JPY",0,"points")+'</span>':"";
+    return '<button type="button" class="'+classes+(iso===today?" today":"")+'" data-action="point-calendar-day" data-id="'+iso+'" aria-label="'+e(iso)+'"'+(iso===today?' aria-current="date"':"")+'><span class="point-calendar-date">'+day+'</span>'+earnedHtml+pendingHtml+'</button>';
+  }).join("");
+  return '<section class="point-calendar-month"><h4>'+e(pointCalendarMonthTitle(year,month))+'</h4><div class="point-calendar-grid" role="grid" aria-label="'+e(pointCalendarMonthTitle(year,month))+'">'+weekdays.map(day=>'<span class="point-calendar-weekday" role="columnheader">'+day+'</span>').join("")+cells+'</div></section>';
+}
+function pointCalendarPanelHtml(w,pointAccounts){
+  const account=pointAccounts.find(row=>String(row.id)===String(pointCalendarAccountId));
+  const [year,month]=pointCalendarMonth.split("-").map(Number);
+  const key=currentPointCalendarKey(),data=pointCalendarData?.key===key?pointCalendarData:null;
+  const accountSelect='<label class="field point-calendar-account"><span>'+m("积分账户","ポイント口座","Points account")+'</span><select id="pointCalendarAccountSelect">'+pointAccounts.map(row=>'<option value="'+e(String(row.id))+'" '+(String(row.id)===String(pointCalendarAccountId)?"selected":"")+'>'+e(row.name)+" · "+e(row.currency)+'</option>').join("")+'</select></label>';
+  if(!pointCalendarMonth||!Number.isInteger(year)||!Number.isInteger(month))return '<section class="panel point-calendar-panel"><h3>'+m("积分日历","ポイントカレンダー","Points calendar")+'</h3><p class="fineprint">'+m("请选择积分账户后查看积分到账日期。","ポイント口座を選ぶと付与日を確認できます。","Choose a points account to view credited points.")+'</p></section>';
+  const firstMonth=pointCalendarMonthTitle(year,month),nextDate=new Date(Date.UTC(year,month,1)),secondYear=nextDate.getUTCFullYear(),secondMonth=nextDate.getUTCMonth()+1;
+  const periodTitle=currentLanguage==="en-US"?firstMonth+" – "+pointCalendarMonthTitle(secondYear,secondMonth):year===secondYear?year+"年"+month+"月–"+secondMonth+"月":firstMonth+" – "+pointCalendarMonthTitle(secondYear,secondMonth);
+  const previousDisabled=year<=1900&&month<=1,nextDisabled=year>=2199&&month>=11;
+  let calendarBody="";
+  if(!account)calendarBody='<p class="fineprint">'+m("还没有积分账户。请先到“余额”添加积分账户。","ポイント口座がありません。「残高」で追加してください。","No points account yet. Add one under Balances first.")+'</p>';
+  else if(pointCalendarErrorKey===key)calendarBody='<div class="point-calendar-message error">'+m("日历暂时加载失败，请重试。","カレンダーを読み込めませんでした。再試行してください。","The calendar could not be loaded. Please retry.")+' '+b("point-calendar-retry",m("重试","再試行","Retry"),"","text-button accent")+'</div>';
+  else if(!data)calendarBody='<div class="point-calendar-message">'+m("正在读取积分到账记录…","ポイント履歴を読み込み中…","Loading points history…")+'</div>';
+  else{
+    const availableMonths=data.months?.length?data.months:[data];
+    const selectedMonthIndex=availableMonths.findIndex(item=>item.start_date?.slice(0,7)===pointCalendarMonth);
+    const visibleMonths=selectedMonthIndex>=0?availableMonths.slice(selectedMonthIndex,selectedMonthIndex+2):availableMonths.slice(0,2);
+    calendarBody=visibleMonths.map(item=>pointCalendarMonthHtml(w,account,data,item)).join("");
+  }
+  return '<section class="panel point-calendar-panel"><div class="point-calendar-heading"><div><h3>'+m("积分日历","ポイントカレンダー","Points calendar")+'</h3><p class="fineprint">'+m("点击任意日期设置积分：今天和过去修改已到账总数，未来日期可新增或调整待到账积分，按所在地区时间到达当天零点后入账。","日付を押してポイントを設定できます。当日以前は付与済み合計、未来日は付与予定を追加・変更でき、地域の午前0時に入帳します。","Select any date to set points. Today and past dates edit credited totals; future dates add or adjust scheduled points, credited at midnight in your region.")+'</p></div><nav class="point-calendar-shortcuts" aria-label="'+m("积分页面快捷入口","ポイントページのショートカット","Points page shortcuts")+'"><button type="button" class="text-button accent" data-action="point-section-jump" data-id="pointBalancePanel">'+m("积分余额","ポイント残高","Points balance")+'</button><button type="button" class="text-button accent" data-action="point-section-jump" data-id="pointRewardsRules">'+m("返还规则","還元ルール","Reward rules")+'</button></nav></div><div class="point-calendar-toolbar">'+accountSelect+'<div class="point-calendar-month-nav"><button type="button" class="icon-button" data-action="point-calendar-month" data-id="-1" aria-label="'+m("上个月","前月","Previous month")+'" '+(previousDisabled?"disabled":"")+'>‹</button><strong>'+e(periodTitle)+'</strong><button type="button" class="icon-button" data-action="point-calendar-month" data-id="1" aria-label="'+m("下个月","翌月","Next month")+'" '+(nextDisabled?"disabled":"")+'>›</button></div></div><div class="point-calendar-months">'+calendarBody+'</div><div class="point-calendar-legend"><span><i class="earned-dot"></i>'+m("已到账","付与済み","Credited")+'</span><span><i class="pending-dot"></i>'+m("待到账","付与予定","Scheduled")+'</span><details class="point-calendar-note"><summary>'+m("校正说明","修正について","About corrections")+'</summary><p>'+m("今天或过去的修改会保留原消费记录；未来日期的积分到达所在地区当天零点后入账，输入0可取消待到账计划。","当日以前の修正では元の利用記録を保持します。未来日は地域の午前0時に付与され、0を指定すると付与予定を取り消します。","Edits for today or earlier preserve purchases. Future points are credited at midnight in your region; enter 0 to cancel that date’s plan.")+'</p></details></div></section>';
+}
+async function loadPointCalendar(key=currentPointCalendarKey()){
+  if(!key)return;
+  if(pointCalendarLoadingKey){pointCalendarReloadPending=true;return;}
+  const [accountId,monthText]=key.split("|"),[year,month]=monthText.split("-");
+  pointCalendarLoadingKey=key;pointCalendarErrorKey="";
+  const owner=currentUser?.id;
+  if(selectedPage==="more"&&moreTab==="points")renderModule("points");
+  try{
+    const params=new URLSearchParams({accountId,year,month,months:"2"});
+    const result=await readLedger("/api/point-calendar?"+params.toString());
+    if(currentUser?.id!==owner)return;
+    if(result?.revision&&workspace?.revision&&String(result.revision)!==String(workspace.revision)){
+      pointCalendarData=null;void loadWorkspace(true);return;
+    }
+    if(key===currentPointCalendarKey())pointCalendarData={...result,key};
+  }catch(error){
+    if(currentUser?.id===owner&&key===currentPointCalendarKey())pointCalendarErrorKey=key;
+  }finally{
+    if(pointCalendarLoadingKey===key)pointCalendarLoadingKey="";
+    if(selectedPage==="more"&&moreTab==="points")renderModule("points");
+    if(pointCalendarReloadPending){
+      pointCalendarReloadPending=false;
+      const nextKey=currentPointCalendarKey();
+      if(nextKey)void loadPointCalendar(nextKey);
+    }
+  }
+}
+function refreshPointCalendarAfterChange(){
+  pointCalendarData=null;pointCalendarErrorKey="";
+  if(!currentPointCalendarKey())return;
+  void loadWorkspace(true).then(()=>{
+    const key=currentPointCalendarKey();
+    if(key)void loadPointCalendar(key);
+  }).catch(()=>{});
+}
+async function submitPointCalendarChange(action,accountId,date,amount){
+  const result=await runAction(action,{accountId:Number(accountId),date,amount},null,false);
+  if(result?.queued)return result;
+  pointCalendarData=null;pointCalendarErrorKey="";
+  await loadWorkspace(true);
+  const key=currentPointCalendarKey();if(key)await loadPointCalendar(key);
+  showToast(action==="point_calendar_pending_set"
+    ?m("待到账积分已更新。","付与予定ポイントを更新しました。","Scheduled points were updated.")
+    :m("当天已到账积分已更新。","当日の付与ポイントを更新しました。","Points credited that day were updated."));
+  return result;
+}
+function rulePagerHtml(total, active, action, label){
+  if(!total)return "";
+  const arrow=(target,symbol,title)=>'<button type="button" class="point-rule-tab rule-page-arrow" data-action="'+action+'" data-id="'+target+'" aria-label="'+e(title)+'" '+(target<0||target>=total?"disabled":"")+'>'+symbol+'</button>';
+  const numbers=Array.from({length:total},(_,index)=>{
+    const current=index===active;
+    return '<button type="button" class="point-rule-tab'+(current?" selected":"")+'" data-action="'+action+'" data-id="'+index+'" aria-label="'+e(label+" "+(index+1))+'"'+(current?' aria-current="page"':'')+'>'+(index+1)+'</button>';
+  }).join("");
+  return '<nav class="point-rule-pager" aria-label="'+e(label)+'">'+
+    arrow(active-1,"‹",m("上一页","前のページ","Previous page"))+
+    '<div class="rule-page-numbers">'+numbers+'</div>'+
+    arrow(active+1,"›",m("下一页","次のページ","Next page"))+
+    '<span class="point-rule-page-count" aria-live="polite">'+(active+1)+' / '+total+'</span></nav>';
+}
+function revealActiveRulePage(root){
+  const numbers=root.querySelector(".rule-page-numbers");
+  const current=numbers?.querySelector('[aria-current="page"]');
+  if(!current)return;
+  const viewport=numbers.getBoundingClientRect();
+  const page=current.getBoundingClientRect();
+  if(page.left<viewport.left)numbers.scrollLeft-=viewport.left-page.left+4;
+  if(page.right>viewport.right)numbers.scrollLeft+=page.right-viewport.right+4;
+}
+function pointRewardsPageHtml(w){
+  const rules=pointRewardsDraft||(pointRewardsDraft=deepCopy(w.preferences?.pointRewardRules||[]));
+  pointRewardsActiveIndex=rules.length?Math.max(0,Math.min(rules.length-1,Number(pointRewardsActiveIndex)||0)):0;
+  const animateActiveRule=pointRewardsAnimateActive;
+  pointRewardsAnimateActive=false;
+  const deleteLinkedRewards=deleteLinkedPointRewardsDraft??(deleteLinkedPointRewardsDraft=w.preferences?.deleteLinkedPointRewards!==false);
+  const pointAccounts=(cachedBootstrap?.accounts||[]).filter(account=>account.type==="points"&&account.currency==="JPY");
+  const paymentAccounts=(cachedBootstrap?.accounts||[]).filter(account=>account.type!=="points");
+  const balances=(w.cash||[]).filter(account=>account.account_type==="points");
+  const recent=(w.transactions||[]).filter(row=>String(row.source||"").startsWith("auto_point_reward:")||String(row.source||"").startsWith("detached_point_reward:")||String(row.source||"").startsWith("manual_point_reward:")).slice(0,12);
+  const selectOptions=(items,selected,emptyLabel)=>items.length?items.map(account=>'<option value="'+e(String(account.id))+'" '+(String(selected)===String(account.id)?"selected":"")+'>'+e(account.name)+" · "+e(account.currency)+'</option>').join(""):'<option value="">'+e(emptyLabel)+'</option>';
+  const rulesHtml=rules.slice(pointRewardsActiveIndex,pointRewardsActiveIndex+1).map(rule=>{
+    const index=pointRewardsActiveIndex;
+    const mode=rule.mode||"rate",timing=rule.timing||"immediate";
+    const rate=rule.rate_percent??((Number(rule.rate_bps||0)>0?Number(rule.rate_bps)/100:1).toFixed(2));
+    const stepJpy=Number(rule.step_jpy)>0?rule.step_jpy:200;
+    const pointsPerStep=Number(rule.points_per_step)>0?rule.points_per_step:2;
+    const daysAfter=Number(rule.days_after)>0?rule.days_after:7;
+    const monthlyDay=Number(rule.monthly_day)>0?Number(rule.monthly_day):1;
+    return '<section class="point-rule'+(animateActiveRule?" point-rule-entering":"")+'" data-point-rule="'+index+'"><div class="point-rule-head"><div class="point-rule-heading"><strong>'+m("返还规则","還元ルール","Reward rule")+' '+(index+1)+'</strong><label class="point-rule-enabled"><input type="checkbox" data-point-rule-key="enabled" '+(rule.enabled!==false?"checked":"")+'><span>'+m("启用这条规则","このルールを有効にする","Enable this rule")+'</span></label></div>'+b("point-rule-remove",m("删除","削除","Remove"),index,"text-button danger-text")+'</div><div class="point-rule-fields">'+
+      '<label class="field"><span>'+m("付款账户","支払口座","Payment account")+'</span><select data-point-rule-key="payment_account_id">'+selectOptions(paymentAccounts,rule.payment_account_id,m("没有可用账户","利用できる口座がありません","No eligible accounts"))+'</select></label>'+
+      '<label class="field"><span>'+m("积分存入","還元先ポイント口座","Points account")+'</span><select data-point-rule-key="points_account_id">'+selectOptions(pointAccounts,rule.points_account_id,m("请先创建积分账户","先にポイント口座を作成してください","Create a points account first"))+'</select></label>'+
+      '<label class="field"><span>'+m("计算方式","計算方法","Calculation")+'</span><select data-point-rule-key="mode"><option value="rate" '+(mode==="rate"?"selected":"")+'>'+m("按比例返还","還元率で計算","Percentage")+'</option><option value="threshold" '+(mode==="threshold"?"selected":"")+'>'+m("每满金额返固定积分","金額ごとに固定ポイント","Points per spend tier")+'</option></select></label>'+
+      '<label class="field" data-calc-mode="rate" '+(mode!=="rate"?"hidden":"")+'><span>'+m("返还比例（%）","還元率（%）","Reward rate (%)")+'</span><div class="point-rate-input"><input type="number" inputmode="decimal" min="0.01" max="100" step="0.01" data-point-rule-key="rate_percent" value="'+e(rate)+'"><span>%</span></div></label>'+
+      '<label class="field" data-calc-mode="threshold" '+(mode!=="threshold"?"hidden":"")+'><span>'+m("每满消费金额（JPY）","利用額の単位（JPY）","Spend tier (JPY)")+'</span><input type="number" inputmode="numeric" min="1" max="1000000000" step="1" data-point-rule-key="step_jpy" value="'+e(String(stepJpy))+'"></label>'+
+      '<label class="field" data-calc-mode="threshold" '+(mode!=="threshold"?"hidden":"")+'><span>'+m("每档返还积分","1段あたりのポイント","Points per tier")+'</span><input type="number" inputmode="numeric" min="1" max="1000000000" step="1" data-point-rule-key="points_per_step" value="'+e(String(pointsPerStep))+'"></label>'+
+      '<label class="field"><span>'+m("到账时间","付与時期","Crediting time")+'</span><select data-point-rule-key="timing"><option value="immediate" '+(timing==="immediate"?"selected":"")+'>'+m("消费次日零点","利用翌日の午前0時","Midnight after purchase")+'</option><option value="after_days" '+(timing==="after_days"?"selected":"")+'>'+m("消费后若干天零点","利用から数日後の午前0時","Midnight after a number of days")+'</option><option value="monthly_day" '+(timing==="monthly_day"?"selected":"")+'>'+m("每月固定日期零点","毎月指定日の午前0時","Midnight on a fixed day each month")+'</option></select></label>'+
+      '<label class="field" data-timing-mode="after_days" '+(timing!=="after_days"?"hidden":"")+'><span>'+m("消费后几天零点到账","利用から何日後の午前0時","Days after purchase at midnight")+'</span><input type="number" inputmode="numeric" min="1" max="365" step="1" data-point-rule-key="days_after" value="'+e(String(daysAfter))+'"></label>'+
+      '<label class="field" data-timing-mode="monthly_day" '+(timing!=="monthly_day"?"hidden":"")+'><span>'+m("每月几号零点到账","毎月何日の午前0時","Day of month at midnight")+'</span><select data-point-rule-key="monthly_day">'+Array.from({length:31},(_,index)=>index+1).map(day=>'<option value="'+day+'" '+(monthlyDay===day?"selected":"")+'>'+m(day+"号",day+"日","Day "+day)+'</option>').join("")+'</select></label>'+
+      '<label class="field point-rule-note"><span>'+m("备注条件（留空为默认规则）","条件メモ（空欄は通常ルール）","Condition note (blank means default)")+'</span><textarea rows="2" maxlength="500" data-point-rule-key="note" placeholder="'+e(m("例如：仅限煤炉网站购买","例：メルカリでの購入のみ","For example: Mercari purchases only"))+'">'+e(String(rule.note||""))+'</textarea></label>'+
+      '</div></section>';
+  }).join("");
+  const rulePager=rulePagerHtml(rules.length,pointRewardsActiveIndex,"point-rule-page",m("返还规则","還元ルール","Reward rules"));
+  const pointRuleConflictHtml=pointRewardsConflict?'<p class="warning-banner">'+m("积分返还规则已在其他设备更新。你的草稿仍保留；载入最新规则后可手动合并。","ポイント還元ルールが別の端末で更新されました。下書きは保持されています。最新のルールを読み込んで手動で統合できます。","Points reward rules changed on another device. Your draft is preserved; load the latest rules to merge it manually.")+' '+b("point-rules-reload",m("载入最新规则","最新を読み込む","Load latest rules"))+'</p>':'';
+  const balanceCards=balances.length?balances.map(account=>'<article class="point-balance-card"><span>'+e(account.account_name)+'</span><strong>'+money(account.balance_minor,"JPY",account.minor_digits,"points")+'</strong></article>').join(""):'<p class="fineprint">'+m("还没有积分账户。请先到“余额”添加账户，并将类型设为“积分”。","ポイント口座がありません。「残高」で口座を追加し、種類を「ポイント」に設定してください。","No points account yet. Add one under Balances and set its type to Points.")+'</p>';
+  const pending=w.pendingPointRewards||[];
+  const pendingRows=pending.length?pending.map(row=>'<div class="point-history-row"><div><strong>'+e(row.purchase_description||m("消费积分","利用ポイント","Purchase reward"))+'</strong><small>'+e(row.due_date)+(row.payment_account_name?" · "+e(row.payment_account_name)+" → ":" · ")+e(row.points_account_name||"")+'</small></div><strong>+'+money(row.amount_minor,"JPY",0,"points")+'</strong></div>').join(""):'<p class="fineprint">'+m("目前没有等待到账的积分。","付与待ちのポイントはありません。","No rewards are waiting to be credited.")+'</p>';
+  const recentRows=recent.length?recent.map(row=>'<div class="point-history-row"><div><strong>'+e(row.description||m("自动返积分","自動ポイント還元","Automatic points reward"))+'</strong><small>'+e(row.occurred_on||"")+" · "+e(row.account_name||"")+'</small></div><strong>+'+money(row.amount_minor,row.currency||"JPY",row.currency_minor_digits??0,"points")+'</strong></div>').join(""):'<p class="fineprint">'+m("设置规则后，新消费产生的积分会显示在这里。","ルール設定後、新しい利用で獲得したポイントがここに表示されます。","Rewards from future purchases will appear here after you set a rule.")+'</p>';
+  return pointCalendarPanelHtml(w,pointAccounts)+
+    '<section class="panel point-overview" id="pointBalancePanel"><div class="section-heading"><div><h3>'+m("积分余额","ポイント残高","Points balances")+'</h3><p class="fineprint">'+m("每1点按1日元等值记录，积分单独展示，不计入日常账户资产。","1ポイントを1円相当で記録します。日常の口座資産とは分けて表示します。","One point is recorded as ¥1 equivalent and shown separately from cash assets.")+'</p></div></div><div class="point-balance-grid">'+balanceCards+'</div></section>'+
+    '<section class="panel point-delete-rewards-panel"><label><input id="pointDeleteLinkedRewards" type="checkbox" '+(deleteLinkedRewards?"checked":"")+'><span>'+m("删除消费账目时，同步删除关联的已到账积分","購入記録を削除すると、関連する付与済みポイントも削除","Delete linked credited points when deleting a purchase")+'</span></label><p class="fineprint">'+m("关闭后，已到账积分会保留为独立记录；未到账的积分计划仍会取消。","オフにすると付与済みポイントは独立した記録として残ります。未付与の予定はどちらの場合も取り消します。","When off, credited points stay as independent records. Pending reward plans are canceled either way.")+'</p></section>'+
+    pointRuleConflictHtml+'<section class="panel point-rules-panel" id="pointRewardsRules"><div class="section-heading"><div><h3>'+m("消费自动返积分","利用時の自動ポイント還元","Automatic rewards on purchases")+'</h3><p class="fineprint">'+m("备注规则由已配置的记账模型在后台判断；无备注规则直接按公式计算。","条件メモ付きルールは設定済みモデルがバックグラウンドで判定し、通常ルールは数式で計算します。","The configured bookkeeping model checks noted rules in the background; blank-note rules use the formula directly.")+'</p></div></div><div class="point-rules-toolbar">'+b("point-rule-add",icon("plus")+" "+m("添加规则","ルールを追加","Add rule"))+rulePager+b("point-rewards-save",m("保存","保存","Save"),"","button primary")+'</div><div class="point-rules-list">'+(rulesHtml||'<p class="fineprint">'+m("还没有返还规则，添加一条即可开始自动累计。","還元ルールはまだありません。追加すると自動で貯まります。","No reward rules yet. Add one to start tracking rewards automatically.")+'</p>')+'</div></section>'+
+    '<section class="panel point-history-panel"><h3>'+m("待返积分","付与待ちポイント","Pending rewards")+'</h3>'+pendingRows+'</section>'+
+    '<section class="panel point-history-panel"><h3>'+m("最近自动返还","最近の自動還元","Recent automatic rewards")+'</h3>'+recentRows+'</section>';
+}
 function renderModule(id) {
   if(id==="budget"||id==="reports"){
     financialTab=id==="budget"?"budget":"balance";
     id="finance";
   }
   const root=$("#modulePanel"), w=workspace;if(!w){root.innerHTML=moduleHeader(id)+'<div class="panel workspace-error" role="alert"><p>'+e(workspaceError||m("账本尚未载入。","台帳を読み込み中です。","The ledger has not loaded yet."))+'</p>'+b("workspace-retry",m("重试","再試行","Retry"),"","button primary")+'</div>';return;}
+  if(id==="points"){
+    const pointAccounts=(cachedBootstrap?.accounts||[]).filter(account=>account.type==="points"&&account.currency==="JPY");
+    if(!pointCalendarMonth)pointCalendarMonth=pointCalendarCurrentDate().slice(0,7);
+    if(!pointAccounts.some(account=>String(account.id)===String(pointCalendarAccountId)))pointCalendarAccountId=String(pointAccounts[0]?.id||"");
+    const calendarKey=currentPointCalendarKey();
+    if(calendarKey&&pointCalendarData?.key!==calendarKey){
+      const [accountId,calendarMonth]=calendarKey.split("|"),embedded=workspace.pointCalendars?.[accountId];
+      const monthIndex=embedded?.months?.findIndex(item=>item.start_date?.slice(0,7)===calendarMonth)??-1;
+      if(monthIndex>=0&&embedded.months.length>=monthIndex+2)pointCalendarData={...embedded,key:calendarKey};
+    }
+    root.innerHTML=moduleHeader(id)+pointRewardsPageHtml(w);
+    revealActiveRulePage(root);
+    const balancePanel=root.querySelector(".point-overview"),calendarPanel=root.querySelector(".point-calendar-panel");
+    if(balancePanel&&calendarPanel)calendarPanel.after(balancePanel);
+    root.querySelectorAll(".point-history-panel").forEach(panel=>panel.remove());
+    root.querySelectorAll("[data-point-rule]").forEach(updatePointRewardRuleFields);
+    if(calendarKey&&pointCalendarData?.key!==calendarKey&&pointCalendarLoadingKey!==calendarKey&&pointCalendarErrorKey!==calendarKey&&(!workspaceLoading||workspace.pointCalendars))void loadPointCalendar(calendarKey);
+    return;
+  }
   let content=moduleHeader(id);
   if(id==="settings"){
     const queuePanel=document.querySelector(".queue-panel");if(queuePanel&&!$("#backupPage").contains(queuePanel))$("#backupPage").append(queuePanel);
@@ -1897,23 +2344,15 @@ function renderModule(id) {
     w.recurring.map(row=>'<article class="panel"><div class="spread"><h3>'+e(row.name)+'</h3><strong>'+money(row.amount_minor,row.currency,row.minor_digits)+'</strong></div><p>'+e(row.account_name)+" · "+e(row.category_name)+'</p><p class="muted">'+e(row.next_due_date)+" · "+e({daily:m("每天","毎日","Daily"),weekly:m("每周","毎週","Weekly"),monthly:m("每月","毎月","Monthly"),yearly:m("每年","毎年","Yearly")}[row.frequency])+'</p><div class="button-row">'+b("recurring-edit",m("编辑","編集","Edit"),row.id)+b("recurring-toggle",row.enabled==="1"?m("暂停","停止","Pause"):m("启用","有効化","Enable"),row.id)+b("recurring-delete",m("删除","削除","Delete"),row.id,"button danger-text")+'</div></article>').join("");
   if(id==="rules"){
     const rules=paymentRulesDraft||(paymentRulesDraft=deepCopy(w.preferences?.paymentRules||[])),accounts=fieldsAccount();
-    content+='<p class="fineprint payment-rules-intro">'+m("用途说明什么时候使用这条规则；扣款顺序决定优先从哪个账户付款。","用途はルールを使う場面、引落順は優先する口座を表します。","Purpose tells when to use a rule; the order sets which account pays first.")+'</p><div class="button-row payment-rules-tools">'+b("rule-add",icon("plus")+" "+m("添加规则","ルールを追加","Add rule"))+b("payment-rules-save",m("保存","保存","Save"),"","button primary")+'</div>';
-    const cards=rules.map((rule,index)=>'<section class="rule-editor" data-rule="'+index+'"><div class="spread"><strong>'+m("规则","ルール","Rule")+' '+(index+1)+'</strong>'+b("rule-remove",m("删除规则","ルールを削除","Delete rule"),index,"text-button danger-text")+'</div><label class="field"><span>'+m("支付账户","支払口座","Payment account")+'</span><select data-rule-key="payment_method">'+accounts.map(([name,label])=>'<option value="'+e(name)+'" '+(rule.payment_method===name?"selected":"")+'>'+e(label)+'</option>').join("")+'</select></label><label class="field"><span>'+t("currency")+'</span><select data-rule-key="currency">'+[["",m("不限","指定なし","Any")],["JPY","JPY"],["CNY","CNY"],["USD","USD"]].map(([value,label])=>'<option value="'+value+'" '+(rule.currency===value?"selected":"")+'>'+label+'</option>').join("")+'</select></label><label class="field"><span>'+m("用途提示","適用する用途","Purpose / scenario")+'</span><textarea data-rule-key="purpose" rows="2">'+e(rule.purpose||"")+'</textarea></label><p class="fineprint">'+m("从上到下依次扣款","上から順に引き落とし","Funding priority, top to bottom")+'</p><div class="funding-order">'+(rule.account_order||[rule.payment_method]).map((name,position)=>'<div class="order-row"><span>'+(position+1)+'</span><select data-order="'+position+'">'+(cachedBootstrap?.accounts||[]).map(account=>'<option value="'+e(account.name)+'" '+(account.name===name?"selected":"")+'>'+e(account.name)+" · "+e(account.currency)+'</option>').join("")+'</select>'+b("order-up","↑",index+":"+position,"icon-button")+b("order-down","↓",index+":"+position,"icon-button")+b("order-remove","×",index+":"+position,"icon-button")+'</div>').join("")+'</div>'+b("order-add",m("添加扣款来源","引落元を追加","Add funding source"),index)+'</section>').join("");
+    paymentRulesActiveIndex=Math.max(0,Math.min(rules.length-1,paymentRulesActiveIndex));
+    const pager=rulePagerHtml(rules.length,paymentRulesActiveIndex,"payment-rule-page",m("付款规则","支払ルール","Payment rules"));
+    if(paymentRulesConflict)content+='<p class="warning-banner">'+m("付款规则已在其他设备更新。你的草稿仍保留；载入最新规则后可手动合并。","支払ルールが別の端末で更新されました。下書きは保持されています。最新のルールを読み込んで手動で統合できます。","Payment rules changed on another device. Your draft is preserved; load the latest rules to merge it manually.")+' '+b("payment-rules-reload",m("载入最新规则","最新を読み込む","Load latest rules"))+'</p>';
+    content+='<p class="fineprint payment-rules-intro">'+m("用途说明什么时候使用这条规则；扣款顺序决定优先从哪个账户付款。","用途はルールを使う場面、引落順は優先する口座を表します。","Purpose tells when to use a rule; the order sets which account pays first.")+'</p><div class="point-rules-toolbar payment-rules-tools">'+b("rule-add",icon("plus")+" "+m("添加规则","ルールを追加","Add rule"))+pager+b("payment-rules-save",m("保存","保存","Save"),"","button primary")+'</div>';
+    const cards=rules.slice(paymentRulesActiveIndex,paymentRulesActiveIndex+1).map(rule=>{
+      const index=paymentRulesActiveIndex;
+      return '<section class="rule-editor" data-rule="'+index+'"><div class="spread"><strong>'+m("规则","ルール","Rule")+' '+(index+1)+'</strong>'+b("rule-remove",m("删除规则","ルールを削除","Delete rule"),index,"text-button danger-text")+'</div><label class="field"><span>'+m("支付账户","支払口座","Payment account")+'</span><select data-rule-key="payment_method">'+accounts.map(([name,label])=>'<option value="'+e(name)+'" '+(rule.payment_method===name?"selected":"")+'>'+e(label)+'</option>').join("")+'</select></label><label class="field"><span>'+t("currency")+'</span><select data-rule-key="currency">'+[["",m("不限","指定なし","Any")],["JPY","JPY"],["CNY","CNY"],["USD","USD"]].map(([value,label])=>'<option value="'+value+'" '+(rule.currency===value?"selected":"")+'>'+label+'</option>').join("")+'</select></label><label class="field"><span>'+m("用途提示","適用する用途","Purpose / scenario")+'</span><textarea data-rule-key="purpose" rows="2">'+e(rule.purpose||"")+'</textarea></label><label class="field"><span>'+m("扣款方式","引落方法","Payment handling")+'</span><select data-rule-key="allocation_mode">'+[["split",m("按顺序分摊","順に分割","Split in order")],["whole",m("余额不足时整笔顺延","残高不足時は全額を次へ","Defer the whole payment if short")]].map(([value,label])=>'<option value="'+value+'" '+((rule.allocation_mode||"split")===value?"selected":"")+'>'+label+'</option>').join("")+'</select></label><p class="fineprint">'+m("从上到下依次扣款","上から順に引き落とし","Funding priority, top to bottom")+'</p><div class="funding-order">'+(rule.account_order||[rule.payment_method]).map((name,position)=>'<div class="order-row"><span>'+(position+1)+'</span><select data-order="'+position+'">'+(cachedBootstrap?.accounts||[]).map(account=>'<option value="'+e(account.name)+'" '+(account.name===name?"selected":"")+'>'+e(account.name)+" · "+e(account.currency)+'</option>').join("")+'</select>'+b("order-up","↑",index+":"+position,"icon-button")+b("order-down","↓",index+":"+position,"icon-button")+b("order-remove","×",index+":"+position,"icon-button")+'</div>').join("")+'</div>'+b("order-add",m("添加扣款来源","引落元を追加","Add funding source"),index)+'</section>';
+    }).join("");
     content+='<div class="payment-rules-list">'+(cards.length?cards:'<section class="panel payment-rules-empty"><p>'+m("还没有付款规则，添加一条后就能按用途和顺序选择账户。","支払ルールがありません。追加すると用途と優先順位で口座を選べます。","No payment rules yet. Add one to choose accounts by purpose and priority.")+'</p>'+b("rule-add",icon("plus")+" "+m("添加规则","ルールを追加","Add rule"))+'</section>')+'</div>';
-  }
-  if(id==="points"){
-    const rules=pointRewardsDraft||(pointRewardsDraft=deepCopy(w.preferences?.pointRewardRules||[]));
-    const pointAccounts=(cachedBootstrap?.accounts||[]).filter(account=>account.type==="points"&&account.currency==="JPY");
-    const paymentAccounts=(cachedBootstrap?.accounts||[]).filter(account=>account.type!=="points");
-    const balances=(w.cash||[]).filter(account=>account.account_type==="points");
-    const recent=(w.transactions||[]).filter(row=>String(row.source||"").startsWith("auto_point_reward:")).slice(0,12);
-    const selectOptions=(items,selected,emptyLabel)=>items.length?items.map(account=>'<option value="'+e(String(account.id))+'" '+(String(selected)===String(account.id)?"selected":"")+'>'+e(account.name)+" · "+e(account.currency)+'</option>').join(''):'<option value="">'+e(emptyLabel)+'</option>';
-    const cards=rules.map((rule,index)=>'<section class="point-rule" data-point-rule="'+index+'"><div class="point-rule-head"><strong>'+m("返还规则","還元ルール","Reward rule")+' '+(index+1)+'</strong>'+b("point-rule-remove",m("删除","削除","Remove"),index,"text-button danger-text")+'</div><div class="point-rule-fields"><label class="field"><span>'+m("付款账户","支払口座","Payment account")+'</span><select data-point-rule-key="payment_account_id">'+selectOptions(paymentAccounts,rule.payment_account_id,m("没有可用账户","利用できる口座がありません","No eligible accounts"))+'</select></label><label class="field"><span>'+m("积分存入","還元先ポイント口座","Points account")+'</span><select data-point-rule-key="points_account_id">'+selectOptions(pointAccounts,rule.points_account_id,m("请先创建积分账户","先にポイント口座を作成してください","Create a points account first"))+'</select></label><label class="field point-rate-field"><span>'+m("返还比例（%）","還元率（%）","Reward rate (%)")+'</span><div class="point-rate-input"><input type="number" inputmode="decimal" min="0.01" max="100" step="0.01" data-point-rule-key="rate_percent" value="'+e((Number(rule.rate_bps||0)/100).toFixed(2))+'"><span>%</span></div></label></div></section>').join("");
-    const balanceCards=balances.length?balances.map(account=>'<article class="point-balance-card"><span>'+e(account.account_name)+'</span><strong>'+money(account.balance_minor,"JPY",account.minor_digits,"points")+'</strong></article>').join(""):'<p class="fineprint">'+m("还没有积分账户。请先到“余额”添加账户，并将类型设为“积分”。","ポイント口座がありません。「残高」で口座を追加し、種類を「ポイント」に設定してください。","No points account yet. Add one under Balances and set its type to Points.")+'</p>';
-    const recentRows=recent.length?recent.map(row=>'<div class="point-history-row"><div><strong>'+e(row.description||m("自动返积分","自動ポイント還元","Automatic points reward"))+'</strong><small>'+e(row.occurred_on||"")+" · "+e(row.account_name||"")+'</small></div><strong>+'+money(row.amount_minor,row.currency||"JPY",row.currency_minor_digits??0,"points")+'</strong></div>').join(""):'<p class="fineprint">'+m("设置规则后，新消费产生的积分会显示在这里。","ルール設定後、新しい利用で獲得したポイントがここに表示されます。","Rewards from future purchases will appear here after you set a rule.")+'</p>';
-    content+='<section class="panel point-overview"><div class="section-heading"><div><h3>'+m("积分余额","ポイント残高","Points balances")+'</h3><p class="fineprint">'+m("每1点按1日元等值记录，积分单独展示，不计入日常账户资产。","1ポイントを1円相当で記録します。日常の口座資産とは分けて表示します。","One point is recorded as ¥1 equivalent and shown separately from cash assets.")+'</p></div></div><div class="point-balance-grid">'+balanceCards+'</div></section>'+
-      '<section class="panel point-rules-panel"><div class="section-heading"><div><h3>'+m("消费自动返积分","利用時の自動ポイント還元","Automatic rewards on purchases")+'</h3><p class="fineprint">'+m("按付款账户设置返还比例。确认入账后的消费会自动记一笔积分收入；改删原消费时会同步调整。按日元等值金额计算，舍去不足1点的部分。规则只应用于保存后新增或修改的消费，不追溯旧账。","支払口座ごとに還元率を設定します。確定済みの利用にポイント収入を自動記録し、元の取引を編集・削除すると連動して更新します。円換算額から計算し、1ポイント未満は切り捨てます。保存後の新規・編集取引に適用し、過去分には遡及しません。","Set a rate for each payment account. Confirmed purchases create a points income entry; editing or deleting the purchase updates the linked reward. Rewards use the JPY-equivalent spend and round down to whole points. Rules apply to purchases entered or edited after saving; past entries are not backfilled.")+'</p></div></div><div class="point-rules-toolbar">'+b("point-rule-add",icon("plus")+" "+m("添加规则","ルールを追加","Add rule"))+b("point-rewards-save",m("保存","保存","Save"),"","button primary")+'</div><div class="point-rules-list">'+(cards||'<p class="fineprint">'+m("还没有返还规则，添加一条即可开始自动累计。","還元ルールはまだありません。追加すると自動で貯まります。","No reward rules yet. Add one to start tracking rewards automatically.")+'</p>')+'</div></section>'+
-      '<section class="panel point-history-panel"><h3>'+m("最近自动返还","最近の自動還元","Recent automatic rewards")+'</h3>'+recentRows+'</section>';
   }
   if(id==="finance") {
     const finance=workspace.reports||workspace;
@@ -2019,6 +2458,51 @@ function renderModule(id) {
     content+='<section class="panel installation"><div class="install-symbol">'+icon("plus")+'</div><h3>'+m("让记账住进你的主屏幕","ホーム画面に家計簿を","A place on your Home Screen")+'</h3><ol><li>'+m("在 iPhone Safari 打开当前 HTTPS 地址。","iPhoneのSafariでこのHTTPSアドレスを開きます。","Open this HTTPS address in Safari on iPhone.")+'</li><li>'+m("点“分享”，选择“添加到主屏幕”。","共有から「ホーム画面に追加」を選択。","Tap Share, then Add to Home Screen.")+'</li><li>'+m("开启“作为网页 App 打开”（如有），再点“添加”。","表示される場合はWebアプリとして開くを有効にし「追加」。","Enable Open as Web App if shown, then tap Add.")+'</li></ol><p>'+installHelp+'</p><p class="address-display">'+e(location.origin)+'</p>'+(cloud?"":'<a class="button secondary" href="/test-ca.cer">'+m("下载本机测试证书","テスト証明書を取得","Download test certificate")+'</a>')+'</section>';
   }
   root.innerHTML=content;
+  if(id==="rules"){
+    const accounts=cachedBootstrap?.accounts||[];
+    root.querySelectorAll(".rule-editor[data-rule]").forEach(editor=>{
+      const rule=paymentRulesDraft?.[Number(editor.dataset.rule)];if(!rule)return;
+      const mode=editor.querySelector('[data-rule-key="allocation_mode"]');
+      if(mode&&!Array.from(mode.options).some(option=>option.value==="per_source")){
+        const option=document.createElement("option");option.value="per_source";
+        option.textContent=m("逐来源设置","引落元ごとに設定","Set each source separately");mode.append(option);
+      }
+      if(mode){mode.value=rule.allocation_mode||"split";const field=mode.closest(".field");
+        if(field&&!editor.querySelector(".source-policy-help")){const help=document.createElement("p");help.className="fineprint source-policy-help";
+          help.textContent=m("仅“逐来源设置”使用下方策略。可付一部分会扣除当前可用金额；不足以付清剩余款时跳过则扣 0 并继续下一来源。整条路线不足时不会记入部分账目。","「引落元ごとに設定」の場合、下の方針を使います。一部支払は利用可能額を引き落とし、残額を払い切れない場合にスキップすると0円で次の引落元へ進みます。全額を賄えない場合は一部だけ記録しません。","Only Set each source separately uses the policies below. Pay part deducts the available amount; Skip if short deducts zero when it cannot cover the remaining bill, then tries the next source. The ledger is written only if the full bill is covered.");field.after(help);}}
+      const refs=Array.isArray(rule.account_order_sources)?rule.account_order_sources:[];
+      const sourceFor=(account,name)=>account
+        ?refs.find(source=>String(source?.account_id||"")===String(account.id))
+        :refs.find(source=>String(source?.account_name||"")===String(name));
+      editor.querySelectorAll("[data-order]").forEach((select,position)=>{
+        const name=String(rule.account_order?.[position]??select.value??"");
+        const positionSource=refs[position];
+        const account=positionSource
+          ?accounts.find(item=>String(item.id)===String(positionSource.account_id))
+          :accounts.find(item=>String(item.name)===name);
+        const savedSource=positionSource||sourceFor(account,name);
+        for(const option of select.options){
+          const matched=accounts.find(item=>String(item.name)===String(option.value));
+          if(matched)option.dataset.accountId=String(matched.id);
+        }
+        if(account){select.value=account.name;}
+        else if(name){
+          const missing=document.createElement("option");missing.value=name;missing.selected=true;missing.disabled=true;
+          missing.dataset.accountId=String(savedSource?.account_id||"");
+          missing.textContent=m("账户未登记：","未登録口座：","Account not registered: ")+name;
+          select.insertBefore(missing,select.firstChild);select.value=name;
+        }
+        const policy=document.createElement("div");policy.className="order-policy";
+        const label=document.createElement("label");label.className="field";
+        const caption=document.createElement("span");caption.textContent=m("此来源余额不足时","この引落元で残額が不足する場合","If this source is short");
+        const choice=document.createElement("select");choice.dataset.orderStrategy=String(position);
+        choice.innerHTML='<option value="partial">'+m("可付一部分","一部支払う","Pay part")+'</option><option value="skip">'+m("不足以付清剩余时跳过","残額を払い切れない場合はスキップ","Skip if short")+'</option>';
+        choice.value=savedSource?.insufficient_strategy==="skip"?"skip":"partial";
+        label.append(caption,choice);policy.append(label);select.closest(".order-row")?.after(policy);
+      });
+    });
+  }
+  if(id==="rules")revealActiveRulePage(root);
   if(id==="finance"&&financialTab==="budget"){
     const chart=root.querySelector(".trend-chart"),wrap=root.querySelector(".finance-chart-wrap"),tooltip=root.querySelector(".finance-chart-tooltip");
     chart?.addEventListener("pointermove",event=>{
@@ -2153,7 +2637,7 @@ function fieldsAccount(type="all") {
   return (cachedBootstrap?.accounts||[]).filter(row=>type==="all"?row.type!=="points":type==="cash"?row.type!=="credit"&&row.type!=="points":row.type===type).map(row=>[row.name,row.name+" · "+row.currency]);
 }
 const fieldsCategories=kind=>(cachedBootstrap?.categories||[]).filter(row=>row.kind===kind).map(row=>[row.name,row.display_name]);
-const field=(name,label,type="text",value="",options=[])=>({name,label,type,value,options});
+const field=(name,label,type="text",value="",options=[],className="")=>({name,label,type,value,options,className});
 async function openForm(title, fields, submit, options={}) {
   $("#editorSave").classList.remove("hidden");
   $("#editorTitle").textContent=title;$("#editorSave").textContent=m("保存","保存","Save");$("#editorCancel").textContent=t("cancel");
@@ -2193,6 +2677,7 @@ async function confirmOnce(target,impact,labels={}) {
     const finish=value=>{
       if(settled)return;settled=true;
       cancel.onclick=null;accept.onclick=null;dialog.onclick=null;
+      window.setupDialogBackdropDismiss?.(dialog,null);
       dialog.removeEventListener("cancel",onCancel);dialog.removeEventListener("close",onClose);
       if(dialog.open)dialog.close();
       resolve(value);
@@ -2200,7 +2685,7 @@ async function confirmOnce(target,impact,labels={}) {
     const onCancel=event=>{event.preventDefault();finish(false);};
     const onClose=()=>finish(false);
     cancel.onclick=()=>finish(false);accept.onclick=()=>finish(true);
-    dialog.onclick=event=>{if(event.target===dialog)finish(false);};
+    window.setupDialogBackdropDismiss?.(dialog,()=>finish(false));
     dialog.addEventListener("cancel",onCancel);dialog.addEventListener("close",onClose);
     try{if(typeof dialog.showModal==="function")dialog.showModal();else dialog.setAttribute("open","");}
     catch{dialog.setAttribute("open","");}
@@ -2224,7 +2709,7 @@ function showActionProgress(action,state="running",error="") {
     cloud_connect:[m("正在保存云端连接…","クラウド接続を保存中…","Saving cloud connection…"),m("正在安全保存授权信息，请稍候。","認証情報を安全に保存しています。","Saving authorization securely. Please wait.")],
     payment_rules:[m("正在保存支付规则…","支払ルールを保存中…","Saving payment rules…"),m("正在提交更改并刷新账本。请勿重复点击。","変更を送信して台帳を更新しています。重複して操作しないでください。","Submitting changes and refreshing the ledger. Please do not click again.")],
     agent:[m("正在处理你的请求…","リクエストを処理中…","Processing your request…"),m("记账可能需要一点时间；你可以继续查看其他页面，也可以在这里中断。","処理に時間がかかる場合があります。ほかの画面を確認するか、ここで中断できます。","This may take a little while. You can view other pages or stop the task here.")],
-    agent_prepare:[m("正在处理你的请求…","リクエストを処理中…","Processing your request…"),m("模型正在识别内容；完成后会先在本机更新，再后台同步云端。","モデルが内容を確認しています。完了後、まず端末に反映し、バックグラウンドで同期します。","The model is preparing your entry. It will appear here first, then sync to the cloud in the background.")],
+    agent_prepare:[m("正在处理你的请求…","リクエストを処理中…","Processing your request…"),m("助手正在识别内容。需要记账时，会先写入云端账本再显示回执。","内容を確認しています。記帳が必要な場合は、クラウドに保存してから結果を表示します。","The assistant is reading your request. Any entries will be saved to the cloud before the receipt is shown.")],
   };
   let [title,detail]=copies[action]||[m("正在保存到账本服务器…","台帳サーバーに保存中…","Saving to the ledger server…"),m("正在提交更改并刷新账本。请勿重复点击或关闭页面。","変更を送信して台帳を更新しています。重複操作やページを閉じる操作はお控えください。","Submitting changes and refreshing the ledger. Please do not click again or close the page.")];
   if(state==="done"){title=m("操作已完成","処理が完了しました","Operation complete");detail=m("账本已更新。","台帳を更新しました。","Your ledger is up to date.");}
@@ -2250,7 +2735,8 @@ function showActionProgress(action,state="running",error="") {
 async function runAction(action,data={},progress=null,refresh=true) {
   const owner=currentUser?.id;if(!owner)throw new Error(t("login"));
   if(LOCAL_FIRST_ACTIONS.has(action)){
-    if(activeJob)throw new Error(m("记账仍在处理中，请等待当前请求完成后再修改账本。","記帳を処理中です。完了後に台帳を変更してください。","Bookkeeping is still processing. Wait for it to finish before changing the ledger."));
+    const pointQueueAction=["point_calendar_set","point_calendar_pending_set","point_reward_correct"].includes(action);
+    if(activeJob&&!pointQueueAction)throw new Error(m("记账仍在处理中，请等待当前请求完成后再修改账本。","記帳を処理中です。完了後に台帳を変更してください。","Bookkeeping is still processing. Wait for it to finish before changing the ledger."));
     if(window.confirmBeforeQueuedOperation&&!await window.confirmBeforeQueuedOperation())throw new Error(m("已取消本次操作。","今回の操作を取り消しました。","This operation was cancelled."));
     const operation=newOperation("pending_action",data),preview=buildPendingActionPreview(action,data,operation.opId);
     const item={...operation,type:"pending_action",action,preview,displayLabel:pendingActionLabel(action,data),notBefore:0,error:"",conflict:false};
@@ -2265,12 +2751,15 @@ async function runAction(action,data={},progress=null,refresh=true) {
       await window.onLocalQueueChanged?.(item);
       await renderOutbox();
     }
-    showToast(m("已先保存在本机，正在等待云端接收…","端末に保存しました。クラウドの受付を待っています…","Saved on this device. Waiting for cloud acceptance…"));
+    showToast(pointQueueAction
+      ?m("积分更改已加入后台队列，处理完成后日历会自动更新。","ポイント変更をバックグラウンドキューに追加しました。完了後にカレンダーが更新されます。","Points change queued in the background. The calendar will refresh when it completes.")
+      :m("已先保存在本机，正在等待云端接收…","端末に保存しました。クラウドの受付を待っています…","Saved on this device. Waiting for cloud acceptance…"));
     if(navigator.onLine&&serverReachable)void syncQueue();
     return {queued:true,opId:item.opId};
   }
   if(!navigator.onLine||!serverReachable)throw new Error(m("此操作需要连接服务；内容还在当前编辑页。","この操作にはサービスへの接続が必要です。入力は編集画面に残っています。","This action needs a connection. Your input remains in the editor."));
-  const queuedBeforeDirectAction=await outboxAll();
+  // A backup reads the server's saved ledger, independently of local drafts.
+  const queuedBeforeDirectAction=action==="cloud_upload"?[]:(await outboxAll()).filter(requiresQueueDispatch);
   if(queuedBeforeDirectAction.length){
     if(window.confirmBeforeQueuedOperation&&!await window.confirmBeforeQueuedOperation())throw new Error(m("已取消本次操作。","今回の操作を取り消しました。","This operation was cancelled."));
     void syncQueue();
@@ -2283,7 +2772,17 @@ async function runAction(action,data={},progress=null,refresh=true) {
   const ownsProgress=!progress;
   if(ownsProgress)showActionProgress(action);
   try{
-    let job=await api("/api/action",{method:"POST",body:JSON.stringify({action,data,opId})});
+    const requestOptions={method:"POST",body:JSON.stringify({action,data,opId})};
+    let job;
+    try{job=await api("/api/action",requestOptions);}
+    catch(error){
+      if(action!=="agent_prepare"||!data.images?.length||error.status!==503||currentUser?.id!==owner)throw error;
+      // The first request may already have created a durable job. Replay the
+      // same ID and payload rather than starting another model execution.
+      await sleepMobile(900);
+      if(currentUser?.id!==owner)throw error;
+      job=await api("/api/action",requestOptions);
+    }
     if(currentUser?.id!==owner)throw new Error(t("logout"));
     localStorage.setItem("hh-active-job:"+owner,job.id);
     if(isAgentAction){localStorage.setItem("hh-active-job-agent:"+owner,String(data.agent||chatAgent));localStorage.setItem("hh-active-job-conversation:"+owner,String(data.conversationId||""));}
@@ -2399,7 +2898,7 @@ function renderAgent({refreshBalance=true}={}) {
   const otherAgentBusy=!!(activeJob||agentSubmitting)&&!!activeJobAgent&&activeJobAgent!==chatAgent;
   const pending=agentBusy?'<span class="loading-pulse">'+m("处理中…","処理中…","Working…")+'</span>':otherAgentBusy?m("另一位助手正在处理；可以切换，完成后再发送。","別のアシスタントが処理中です。切り替えはできます。送信は完了後にできます。","Another assistant is working. You can switch modes; send after it finishes."):queryMode?m("自动理解你的话 · 按需查账、记账或闲聊","話の内容に合わせて照会・記帳・会話を切替","Understands your request and routes chat, ledger queries, or bookkeeping"):m("自然地说，认真地记","いつもの言葉で、ていねいに","Your words. A clear record.");
   const assistantHeader='<div class="smart-assistant-banner"><span class="smart-assistant-icon">'+icon("chat")+'</span><span class="smart-assistant-copy"><strong>'+m("智能助手","スマートアシスタント","Smart assistant")+'</strong><small>'+m("自动选择记账、查账或饮食助手","記帳・照会・食事の内容に応じて自動で選択","Automatically chooses bookkeeping, ledger query, or food assistant")+'</small></span></div>';
-  const imageTools='<label class="icon-button" aria-label="'+m("添加图片","画像を追加","Add image")+'">'+icon("folder")+'<input id="chatImageInput" type="file" accept="image/jpeg,image/png,image/webp" multiple></label><span class="muted">'+m("可拖入或选择图片 · 单张不超过20MB · 自动压缩到3MB内","画像をドロップ/選択 · 1枚20MB以下 · 3MB以内に自動圧縮","Drop/select images · max 20 MB each · compressed to under 3 MB")+'</span>';
+  const imageTools='<label class="icon-button" aria-label="'+m("添加图片","画像を追加","Add image")+'">'+icon("folder")+'<input id="chatImageInput" type="file" accept="image/jpeg,image/png,image/webp" multiple></label><span class="muted">'+m("可拖入或选择图片 · 单张不超过20MB · 自动压缩","画像をドロップ/選択 · 1枚20MB以下 · 自動圧縮","Drop/select images · max 20 MB each · automatically compressed")+'</span>';
   const placeholder=queryMode?m("随便聊、问账本，或直接说要记什么","自由に話す、台帳を聞く、記帳を頼む","Chat, ask about your ledger, or tell me what to record"):foodMode?m("问问最近的饮食，或记录今天吃了什么","最近の食生活について質問、または今日の食事を記録","Ask about your diet or record what you ate today"):m("例如：午饭980日元","例：昼食980円","For example: lunch 980 yen");
   const composerAction=agentBusy?(activeJob?b("agent-cancel",m("中断","中断","Stop"),"","button secondary"):'<span class="muted">'+m("正在准备请求…","リクエストを準備中…","Preparing request…")+'</span>'):otherAgentBusy?'<span class="muted">'+m("请等待当前助手完成后发送","現在の処理が終わってから送信してください","Wait for the current request before sending")+'</span>':'<button type="submit" class="send-circle" aria-label="'+m("发送","送信","Send")+'">↑</button>';
   root.innerHTML=assistantHeader+'<div class="chat-caption">'+pending+b("agent-reset",m("新对话","新しい会話","New chat"),"","text-button")+'</div><section id="modelUsagePanel" class="model-usage-panel" aria-live="polite"></section><div id="chatMessages" class="chat-messages" aria-live="polite"></div><form id="chatForm" class="chat-composer"><div id="chatImages" class="chat-images"></div><textarea id="chatInput" rows="3" maxlength="24000" placeholder="'+placeholder+'" aria-label="'+m("消息","メッセージ","Message")+'"></textarea><div class="composer-tools">'+imageTools+composerAction+'</div></form>';
@@ -2434,6 +2933,7 @@ function renderAgent({refreshBalance=true}={}) {
   };
   if(messages.length)$("#chatMessages").scrollTop=$("#chatMessages").scrollHeight;
 }
+const RECEIPT_UPLOAD_BYTES = 480 * 1024;
 function renderAttachments() {
   $("#chatImages").innerHTML=attachments.map((image,index)=>'<button type="button" data-action="image-remove" data-id="'+index+'" aria-label="'+m("移除图片","画像を削除","Remove image")+'"><img src="data:'+image.type+';base64,'+image.data+'" alt="'+e(image.name)+'"><span>×</span></button>').join("");
 }
@@ -2446,14 +2946,16 @@ async function attachImages(files) {
     try{
       const image=await new Promise((resolve,reject)=>{const img=new Image();img.onload=()=>resolve(img);img.onerror=()=>reject(new Error(m("无法读取图片，请使用 JPEG、PNG 或 WebP","JPEG・PNG・WebPを使用してください","Use JPEG, PNG or WebP")));img.src=url;});
       const canvas=document.createElement("canvas");let blob=null;
-      for(const [maxSide,quality] of [[1920,0.9],[1920,0.84],[1920,0.78],[1600,0.8],[1440,0.76]]){
+      // Preserve resolution on long, narrow receipts. Reduce JPEG quality
+      // first and resize only when an unusually dense image needs it.
+      for(const [maxSide,quality] of [[1920,0.86],[1920,0.76],[1920,0.66],[1680,0.72],[1440,0.66]]){
         const scale=Math.min(1,maxSide/Math.max(image.width,image.height));canvas.width=Math.max(1,Math.round(image.width*scale));canvas.height=Math.max(1,Math.round(image.height*scale));
         const context=canvas.getContext("2d");if(!context)throw new Error(m("无法处理图片","画像を処理できません","Could not process image"));
         context.fillStyle="#fff";context.fillRect(0,0,canvas.width,canvas.height);context.drawImage(image,0,0,canvas.width,canvas.height);
         blob=await new Promise((resolve,reject)=>canvas.toBlob(value=>value?resolve(value):reject(new Error(m("无法压缩图片","画像を圧縮できません","Could not compress image"))),"image/jpeg",quality));
-        if(blob.size<=3*1024*1024)break;
+        if(blob.size<=RECEIPT_UPLOAD_BYTES)break;
       }
-      if(!blob||blob.size>3*1024*1024)throw new Error(m("图片仍然过大，请裁剪后再上传","画像が大きすぎます。トリミングして再試行してください","Image is still too large; crop it and try again"));
+      if(!blob||blob.size>RECEIPT_UPLOAD_BYTES)throw new Error(m("图片仍然过大，请裁剪后再上传","画像が大きすぎます。トリミングして再試行してください","Image is still too large; crop it and try again"));
       const data=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result).split(",")[1]||"");reader.onerror=()=>reject(new Error(m("读取压缩图片失败","圧縮画像を読み込めません","Could not read compressed image")));reader.readAsDataURL(blob);});
       if(currentUser?.id!==owner)return;attachments.push({name:file.name,type:"image/jpeg",data});
     }finally{URL.revokeObjectURL(url);}
@@ -2469,7 +2971,7 @@ async function sendAgent(event) {
   try{
     await chatRestoreLoads.get(owner);
     const conversationId=await ensureChatSessionId(owner),chatKey=chatCacheKey(owner,agent,conversationId);
-    const queued=await outboxAll();
+    const queued=(await outboxAll()).filter(requiresQueueDispatch);
     if(queued.length){
       void syncQueue();
       showToast(m("还有记录正在等待云端同步。请等顶部状态灯恢复绿色后再继续记账。","同期待ちの記録があります。上部の表示が緑に戻ってから続けてください。","Entries are still waiting to sync. Continue after the status at the top turns green."),true);
@@ -2482,25 +2984,29 @@ async function sendAgent(event) {
     chats[agent].push({role:"user",text:text+(images.length?"\n"+m("附图","画像","Images")+": "+images.length:"")});
     try{await cacheSet(chatKey,chats[agent]);}catch{}
     $("#chatInput").value="";attachments=[];renderAgent();
-    const result=await runAction("agent_prepare",{agent,text,images,history,conversationId,language:currentLanguage,reportDate:reportDate||null},null,false);
+    const result=await runAction("agent_prepare",{agent,text,images,history,conversationId,language:currentLanguage,reportDate:reportDate||null,commitToCloud:true},null,false);
     if(currentUser?.id!==owner)return;
     if(result.prepared){
       await queuePreparedAgent(result,owner);
       showToast(m("已在此设备保存，云端上传中…","この端末に保存しました。クラウドへ同期中…","Saved on this device. Syncing to cloud…"));
     }else if(result.cloudCommitted){
-      void refreshLedgerViews();
+      void refreshLedgerViews().catch(()=>showToast(t("uploadRefreshFailed"),true));
     }
     const usageBreakdown=Array.isArray(result.usageBreakdown)&&result.usageBreakdown.length?result.usageBreakdown:[{agent:result.usageAgent||agent,vision,usage:result.usage}];
     const usageCosts=usageBreakdown.map(part=>estimateModelUsageCost(part.usage,selectedUsageProfile(part.agent||agent,!!part.vision),new Date()));
     let usagePricing=null;
     if(usageCosts.length&&usageCosts.every(cost=>cost?.available))usagePricing={available:true,currency:"CNY",estimated:true,hit_cny:usageCosts.reduce((sum,cost)=>sum+cost.hit_cny,0),miss_cny:usageCosts.reduce((sum,cost)=>sum+cost.miss_cny,0),output_cny:usageCosts.reduce((sum,cost)=>sum+cost.output_cny,0)};
     else if(result.usage)usagePricing={available:false};
-    const assistantMessage={role:"assistant",text:result.answer,route:result.routedAgent||agent,usage:result.usage?{...result.usage,vision,cost_cny:usagePricing}:null};
-    if(agent==="ledger_query"&&localStorage.getItem(chatSessionKey(owner))!==conversationId){let prior=[];try{prior=await cacheGet(chatKey)||[];}catch{}if(!Array.isArray(prior))prior=[];prior.push(assistantMessage);await cacheSet(chatKey,prior);}else{chats[agent].push(assistantMessage);await cacheSet(chatKey,chats[agent]);}
-    const afterBalance=await refreshModelBalance(agent,vision,{force:true});
-    const beforeAmounts=new Map((beforeBalance?.balances||[]).map(item=>[item.currency,Number(item.total)]));
-    const afterEntry=(afterBalance?.balances||[]).find(item=>beforeAmounts.has(item.currency));
-    if(afterEntry){const before=beforeAmounts.get(afterEntry.currency),after=Number(afterEntry.total);if(Number.isFinite(before)&&Number.isFinite(after)&&before>after)modelBalanceSpend[balanceKey]=afterEntry.currency+" "+(before-after).toFixed(4);else modelBalanceSpend[balanceKey]=m("暂未体现","まだ反映されていません","Not reflected yet");}
+    const answer=result.prepared?m("以下是待同步草稿。","以下は同期待ちの下書きです。","Draft awaiting sync.")+"\n"+result.answer:result.answer;
+    const assistantMessage={role:"assistant",text:answer,route:result.routedAgent||agent,usage:result.usage?{...result.usage,vision,cost_cny:usagePricing}:null};
+    if(agent==="ledger_query"&&localStorage.getItem(chatSessionKey(owner))!==conversationId){let prior=[];try{prior=await cacheGet(chatKey)||[];}catch{}if(!Array.isArray(prior))prior=[];prior.push(assistantMessage);await cacheSet(chatKey,prior).catch(()=>{});}else{chats[agent].push(assistantMessage);await cacheSet(chatKey,chats[agent]).catch(()=>{});}
+    void refreshModelBalance(agent,vision,{force:true}).then(afterBalance=>{
+      if(currentUser?.id!==owner)return;
+      const beforeAmounts=new Map((beforeBalance?.balances||[]).map(item=>[item.currency,Number(item.total)]));
+      const afterEntry=(afterBalance?.balances||[]).find(item=>beforeAmounts.has(item.currency));
+      if(afterEntry){const before=beforeAmounts.get(afterEntry.currency),after=Number(afterEntry.total);if(Number.isFinite(before)&&Number.isFinite(after)&&before>after)modelBalanceSpend[balanceKey]=afterEntry.currency+" "+(before-after).toFixed(4);else modelBalanceSpend[balanceKey]=m("暂未体现","まだ反映されていません","Not reflected yet");}
+      if(agent===chatAgent)renderModelUsagePanel();
+    }).catch(()=>{});
     if(result.prepared)void syncQueue();
   }catch(error){if(currentUser?.id===owner){const sessionId=await ensureChatSessionId(owner),key=chatCacheKey(owner,agent,sessionId),message={role:"assistant",text:error.message};if(agent==="ledger_query"&&localStorage.getItem(chatSessionKey(owner))!==sessionId){let prior=[];try{prior=await cacheGet(key)||[];}catch{}if(!Array.isArray(prior))prior=[];prior.push(message);try{await cacheSet(key,prior);}catch{}}else{chats[agent].push(message);try{await cacheSet(key,chats[agent]);}catch{}}if(images.length)attachments=images;showToast(error.message,true);}}
   finally{agentSubmitting=false;if(activeJobAgent===agent)activeJobAgent="";if(currentUser?.id===owner)renderAgent();}
@@ -2583,22 +3089,138 @@ function capturePaymentRulesDraft(){
   $$("#modulePanel [data-rule]").forEach(node=>{
     const rule=paymentRulesDraft[Number(node.dataset.rule)];if(!rule)return;
     $$(`[data-rule-key]`,node).forEach(input=>rule[input.dataset.ruleKey]=input.value);
-    rule.account_order=$$(`[data-order]`,node).map(input=>input.value);
+    const orderSelects=$$(`[data-order]`,node);
+    rule.account_order=orderSelects.map(input=>input.value);
+    const sources=orderSelects.map(input=>{
+      const option=input.selectedOptions?.[0]||input.options?.[input.selectedIndex];
+      const accountId=String(option?.dataset?.accountId||"");
+      const policy=input.closest?.(".order-row")?.nextElementSibling?.querySelector?.("[data-order-strategy]");
+      if(!accountId)return null;
+      return {account_id:accountId,account_name:input.value,insufficient_strategy:policy?.value||"partial"};
+    });
+    if(sources.length&&sources.every(Boolean))rule.account_order_sources=sources;
+    else delete rule.account_order_sources;
   });
+}
+function syncPaymentRulesDraftFromWorkspace(source=workspace){
+  if(selectedPage!=="more"||moreTab!=="rules"||!source?.preferences)return;
+  const revision=String(source.preferences.paymentRevision||"");
+  if(paymentRulesDraftDirty){if(paymentRulesDraftRevision&&revision&&paymentRulesDraftRevision!==revision)paymentRulesConflict=true;return;}
+  paymentRulesDraft=deepCopy(source.preferences.paymentRules||[]);
+  paymentRulesDraftRevision=revision;
+  paymentRulesConflict=false;
+  paymentRulesActiveIndex=paymentRulesDraft.length?Math.min(paymentRulesActiveIndex,paymentRulesDraft.length-1):0;
+}
+function captureRuleEditorFocus(){
+  const active=document.activeElement;
+  if(!active||!active.matches?.("[data-rule-key],[data-order],[data-order-strategy],[data-point-rule-key]"))return null;
+  return {paymentKey:active.dataset.ruleKey||"",pointKey:active.dataset.pointRuleKey||"",strategyKey:active.dataset.orderStrategy??null,
+    orderKey:active.dataset.order??null,ruleIndex:active.closest("[data-rule]")?.dataset.rule??active.closest("[data-point-rule]")?.dataset.pointRule??"",
+    start:active.selectionStart,end:active.selectionEnd};
+}
+function restoreRuleEditorFocus(saved){
+  if(!saved)return;
+  const selector=saved.pointKey?"[data-point-rule-key]":saved.paymentKey?"[data-rule-key]":saved.strategyKey!==null?"[data-order-strategy]":"[data-order]";
+  const node=$$("#modulePanel "+selector).find(item=>{
+    if(saved.pointKey)return item.dataset.pointRuleKey===saved.pointKey&&item.closest("[data-point-rule]")?.dataset.pointRule===saved.ruleIndex;
+    if(saved.paymentKey)return item.dataset.ruleKey===saved.paymentKey&&item.closest("[data-rule]")?.dataset.rule===saved.ruleIndex;
+    if(saved.strategyKey!==null)return item.dataset.orderStrategy===saved.strategyKey&&item.closest("[data-rule]")?.dataset.rule===saved.ruleIndex;
+    return item.dataset.order===saved.orderKey&&item.closest("[data-rule]")?.dataset.rule===saved.ruleIndex;
+  });
+  if(!node)return;
+  node.focus({preventScroll:true});
+  if(Number.isInteger(saved.start)&&Number.isInteger(saved.end))try{node.setSelectionRange(saved.start,saved.end);}catch{}
+}
+function syncPointRewardsDraftFromWorkspace(source=workspace){
+  if(selectedPage!=="more"||moreTab!=="points"||!source?.preferences)return;
+  const revision=String(source.preferences.pointRewardRevision||"");
+  if(pointRewardsDraftDirty){if(pointRewardsDraftRevision&&revision&&pointRewardsDraftRevision!==revision)pointRewardsConflict=true;return;}
+  pointRewardsDraft=deepCopy(source.preferences.pointRewardRules||[]);
+  pointRewardsDraftRevision=revision;
+  pointRewardsConflict=false;
+  deleteLinkedPointRewardsDraft=source.preferences.deleteLinkedPointRewards!==false;
+  pointRewardsActiveIndex=pointRewardsDraft.length?Math.min(pointRewardsActiveIndex,pointRewardsDraft.length-1):0;
 }
 function capturePointRewardsDraft(){
   if(!Array.isArray(pointRewardsDraft))return;
+  const deleteLinkedRewards=$("#pointDeleteLinkedRewards");
+  if(deleteLinkedRewards)deleteLinkedPointRewardsDraft=deleteLinkedRewards.checked;
   $$("#modulePanel [data-point-rule]").forEach(node=>{
     const rule=pointRewardsDraft[Number(node.dataset.pointRule)];if(!rule)return;
-    $$('[data-point-rule-key]',node).forEach(input=>rule[input.dataset.pointRuleKey]=input.value);
+    $$('[data-point-rule-key]',node).forEach(input=>rule[input.dataset.pointRuleKey]=input.type==="checkbox"?input.checked:input.value);
   });
 }
+function updatePointRewardRuleFields(node){
+  const mode=node.querySelector('[data-point-rule-key="mode"]')?.value||"rate";
+  const timing=node.querySelector('[data-point-rule-key="timing"]')?.value||"immediate";
+  node.querySelectorAll("[data-calc-mode]").forEach(field=>{field.hidden=field.dataset.calcMode!==mode;});
+  node.querySelectorAll("[data-timing-mode]").forEach(field=>{field.hidden=field.dataset.timingMode!==timing;});
+}
+window.openPendingSyncReview=()=>{
+  navigate("more");settingsTab="backup";moreTab="settings";renderMore();
+  $("#settingsQueue")?.scrollIntoView({block:"center"});
+};
 async function handleMobileClick(event) {
   const button=event.target.closest("[data-action]");if(!button)return;
   // Specialized editors own their internal draft controls.
   if(button.closest("#editorBody")&&$("#editorBody").onclick)return;
   const action=button.dataset.action,id=button.dataset.id;
   await guarded(async()=>{
+    if(action==="ledger-selection-mode"){
+      ledgerSelectionMode=true;selectedLedgerIds.clear();renderMobileTransactions();return;
+    }
+    if(action==="ledger-selection-cancel"){
+      ledgerSelectionMode=false;selectedLedgerIds.clear();renderMobileTransactions();return;
+    }
+    if(action==="ledger-selection-item"){
+      const transactionId=String(button.dataset.id||"");
+      const row=findTransactionById(transactionId);
+      if(!transactionSelectable(row))return;
+      const selecting=button.matches('input[type="checkbox"]')?button.checked:!selectedLedgerIds.has(transactionId);
+      if(selecting){
+        if(!selectedLedgerIds.has(transactionId)&&selectedLedgerIds.size>=MAX_BATCH_DELETE){if(button.matches('input[type="checkbox"]'))button.checked=false;showToast(m("一次最多选择100笔账目。","一度に選択できるのは100件までです。","Select up to 100 entries at a time."),true);return;}
+        selectedLedgerIds.add(transactionId);
+      }else selectedLedgerIds.delete(transactionId);
+      renderMobileTransactions();return;
+    }
+    if(action==="ledger-selection-all"){
+      const available=visibleLedgerTransactions().filter(transactionSelectable);
+      selectedLedgerIds.clear();
+      for(const row of available.slice(0,MAX_BATCH_DELETE))selectedLedgerIds.add(String(row.id));
+      renderMobileTransactions();
+      if(available.length>MAX_BATCH_DELETE)showToast(m("一次最多选择100笔账目，已选前100笔。","一度に選択できるのは100件までのため、先頭100件を選択しました。","A batch is limited to 100 entries; the first 100 were selected."));
+      return;
+    }
+    if(action==="ledger-selection-delete"){
+      const rows=[...selectedLedgerIds].map(findTransactionById).filter(transactionSelectable);
+      if(!rows.length){showToast(m("请先选择要删除的账目。","削除する取引を選択してください。","Select entries to delete first."),true);return;}
+      if(rows.length>MAX_BATCH_DELETE)throw new Error(m("一次最多删除100笔账目。","一度に削除できるのは100件までです。","Delete up to 100 entries at a time."));
+      const deleteLinkedRewards=workspace?.preferences?.deleteLinkedPointRewards!==false;
+      const pointDeleteNotice=deleteLinkedRewards
+        ?m("关联的已到账积分会一并删除，待到账计划会取消。","関連する付与済みポイントも削除し、未付与の予定は取り消します。","Linked credited points will also be deleted; pending reward plans will be canceled.")
+        :m("关联的已到账积分会保留为独立记录，待到账计划会取消。","関連する付与済みポイントは独立した記録として残り、未付与の予定は取り消します。","Linked credited points will remain as independent records; pending reward plans will be canceled.");
+      const impact=m("所选 "+rows.length+" 笔账目会先在云端完整备份，再一次性删除；删除成功后不能撤销。","選択した"+rows.length+"件をクラウドに完全バックアップしてから一括削除します。完了後は取り消せません。","The "+rows.length+" selected entries will be fully backed up and deleted together. This cannot be undone after completion.")+" "+pointDeleteNotice;
+      if(!await confirmOnce(m("批量删除账目","取引を一括削除","Delete selected entries"),impact))return;
+      if(window.confirmBeforeQueuedOperation&&!await window.confirmBeforeQueuedOperation())return;
+      const rowSnapshots=rows.map(row=>({rowSnapshot:deepCopy(row),pointRewardDeletePreview:capturePointRewardDeletePreview(row.id,deleteLinkedRewards)}));
+      const operation=newOperation("pending_delete",{ids:rows.map(row=>String(row.id)),baseRevision:String(workspace?.revision||cachedBootstrap?.revision||"")});
+      const item={...operation,rowSnapshots,notBefore:Date.now()+3500,serverAccepted:false,dispatchStarted:false};
+      await outboxPut(item);
+      applyPendingDeletePreview(item,true);
+      await persistPendingDeletePreview();
+      ledgerSelectionMode=false;selectedLedgerIds.clear();
+      renderMobile();await renderOutbox();
+      showToast(m("已将 "+rows.length+" 笔账目标记为待删除，可在云端接收前撤销。",""+rows.length+"件を削除待ちにしました。クラウド受付前なら取り消せます。",rows.length+" entries are queued for deletion. Undo before cloud acceptance."));
+      if(navigator.onLine)void syncQueue();
+      return;
+    }
+    if(action==="queue-copy-draft"){
+      const item=(await outboxAll()).find(row=>row.opId===id&&row.type==="prepared_agent"&&row.conflict);
+      if(!item||currentUser?.id!==item.ownerId)return;
+      await navigator.clipboard.writeText(String(item.previewTitle||""));
+      showToast(m("已复制草稿。请先核对云端有没有这笔，再决定是否重新记账。","下書きをコピーしました。再記帳の前にクラウド側の取引を確認してください。","Draft copied. Check the cloud ledger before re-entering it."));
+      return;
+    }
     if(action==="queue-discard"){
       const item=(await outboxAll()).find(row=>row.opId===id);
       if(!item||!item.conflict)throw new Error(m("此记录没有待处理的同步冲突。","この記録に未解決の同期競合はありません。","This entry has no pending sync conflict."));
@@ -2639,29 +3261,133 @@ async function handleMobileClick(event) {
       return;
     }
     if(action==="workspace-retry"){workspaceError="";renderMobile();return loadWorkspace(true);}
+    if(action==="point-calendar-month"){
+      const delta=Number(id),[year,month]=pointCalendarMonth.split("-").map(Number);
+      if(![-1,1].includes(delta)||!Number.isInteger(year)||!Number.isInteger(month))return;
+      const next=new Date(Date.UTC(year,month-1+delta,1));pointCalendarMonth=next.toISOString().slice(0,7);
+      pointCalendarData=null;pointCalendarErrorKey="";renderModule("points");return;
+    }
+    if(action==="point-section-jump"){
+      const target=document.getElementById(String(id||""));
+      if(target)target.scrollIntoView({behavior:"smooth",block:"start"});
+      return;
+    }
+    if(action==="point-calendar-retry"){
+      pointCalendarData=null;pointCalendarErrorKey="";const key=currentPointCalendarKey();if(key)void loadPointCalendar(key);return;
+    }
+    if(action==="point-calendar-day"){
+      const date=String(id||""),data=pointCalendarData;
+      if(!/^\d{4}-\d{2}-\d{2}$/.test(date)||data?.key!==currentPointCalendarKey())return;
+      const dayData=pointCalendarDayData(data,date),today=pointCalendarCurrentDate(),editingPending=date>today||(date===today&&String(dayData.pending_minor||"0")!=="0");
+      const initialAmount=String(editingPending?dayData.pending_minor||"0":dayData.earned_minor||"0");
+      return openForm(m(editingPending?"设置待到账积分":"设置当天到账积分",editingPending?"付与予定ポイントを設定":"当日の付与ポイントを設定",editingPending?"Set scheduled points":"Set points credited that day"),[
+        field("amount",m(editingPending?"该日待到账积分总数":"当天已到账积分总数",editingPending?"当日の付与予定合計（ポイント）":"当日の付与合計（ポイント）",editingPending?"Total points scheduled for this day":"Total credited that day (points)"),"integer",initialAmount),
+      ],async formData=>{
+        const amount=String(formData.amount||"").trim();
+        if(!/^\d{1,18}$/.test(amount))throw new Error(m("积分数量必须是非负整数。","ポイント数は0以上の整数で入力してください。","Enter a non-negative whole number of points."));
+        await submitPointCalendarChange(editingPending?"point_calendar_pending_set":"point_calendar_set",pointCalendarAccountId,date,amount);
+      },{note:editingPending?m("该日期没有自动返积分时，会新建手动计划；输入0可取消当天计划。计划将在所在地区日期到达当天零点后入账。","自動付与予定がない日は手動予定を作成します。0を入力すると取り消し、地域の午前0時に入帳します。","If no automatic reward is scheduled, this creates a manual plan. Enter 0 to cancel it. Points are credited when your region reaches midnight on that date."):m("这里只修改该日的实际到账总数；原消费和自动返积分记录会保留。","当日の実際の付与合計だけを変更します。元の利用記録と自動還元の関連は保持されます。","This changes only the actual credited total for that day. Original purchases and automatic reward links are preserved.")});
+    }
+    if(action==="point-reward-correct"||action==="point-reward-correct-transaction"){
+      const warning=(workspace?.preferences?.pointRewardWarnings||[]).find(row=>String(row.id)===String(id));
+      const transactionId=action==="point-reward-correct-transaction"?id:warning?.transactionIds?.[0],transaction=findTransactionById(transactionId);
+      if(!transaction||!Number.isSafeInteger(Number(transactionId)))throw new Error(m("找不到这笔消费，请刷新账本后重试。","対象の利用を確認できません。台帳を更新してください。","Purchase not found. Refresh the ledger and try again."));
+      const accountId=Number(transaction.account_id),accounts=(cachedBootstrap?.accounts||[]),pointAccounts=accounts.filter(row=>row.type==="points"&&row.currency==="JPY");
+      if(!pointAccounts.length)throw new Error(m("请先添加日元积分账户。","先に円建てのポイント口座を追加してください。","Add a JPY points account first."));
+      const relatedRules=(workspace.preferences?.pointRewardRules||[]).filter(rule=>Number(rule.payment_account_id)===accountId&&rule.enabled!==false);
+      const defaultRule=relatedRules[0]||{},mode=defaultRule.mode||"rate",timing=defaultRule.timing||"immediate";
+      const sharedNote=String(defaultRule.note||"").trim(),ruleRevision=workspace.preferences?.pointRewardRevision;
+      const savedGroup=relatedRules.length>1&&ruleRevision&&relatedRules.every(rule=>rule.rule_id&&String(rule.note||"").trim()===sharedNote);
+      const defaultBasis=String(transaction.currency||"JPY")==="JPY"?String(transaction.amount_minor||"0"):String(transaction.jpy_equiv_minor||"0");
+      const pointOptions=pointAccounts.map(row=>[String(row.id),row.name+" · "+row.currency]);
+      const fields=[
+        field("basisAmount",m("积分参考金额（JPY）","ポイント計算の基準額（JPY）","Reference amount for points (JPY)"),"integer",defaultBasis),
+        field("pointsAccountId",m("积分存入账户","ポイント口座","Points account"),"select",String(defaultRule.points_account_id||pointAccounts[0].id),pointOptions),
+        field("mode",m("计算方式","計算方法","Calculation"),"select",mode,[["rate",m("按比例返还","還元率で計算","Percentage")],["threshold",m("每满金额返固定积分","金額ごとに固定ポイント","Points per spend tier")]]),
+        field("ratePercent",m("返还比例（%）","還元率（%）","Reward rate (%)"),"decimal",((Number(defaultRule.rate_bps||100)/100)||1).toFixed(2),[],"point-correction-rate"),
+        field("stepJpy",m("每满消费金额（JPY）","利用額の単位（JPY）","Spend tier (JPY)"),"integer",String(defaultRule.step_jpy||200),[],"point-correction-threshold"),
+        field("pointsPerStep",m("每档返还积分","1段あたりのポイント","Points per tier"),"integer",String(defaultRule.points_per_step||2),[],"point-correction-threshold"),
+        field("timing",m("到账时间","付与時期","Crediting time"),"select",timing,[["immediate",m("消费次日零点","利用翌日の午前0時","Midnight after purchase")],["after_days",m("消费后若干天零点","利用から数日後の午前0時","Midnight after a number of days")],["monthly_day",m("每月固定日期零点","毎月指定日の午前0時","Midnight on a fixed day each month")]]),
+        field("daysAfter",m("消费后几天零点到账","利用から何日後の午前0時","Days after purchase at midnight"),"integer",String(defaultRule.days_after||7),[],"point-correction-days"),
+        field("monthlyDay",m("每月几号零点到账","毎月何日の午前0時","Day of month at midnight"),"integer",String(defaultRule.monthly_day||1),[],"point-correction-monthly"),
+      ];
+      return openForm(m("修正这笔积分","このポイントを修正","Correct this reward"),fields,async formData=>{
+        const basisMinor=Number(String(formData.basisAmount||"").trim()),rate=Number(String(formData.ratePercent||"").trim()),stepJpy=Number(String(formData.stepJpy||"").trim()),pointsPerStep=Number(String(formData.pointsPerStep||"").trim()),daysAfter=Number(String(formData.daysAfter||"").trim()),monthlyDay=Number(String(formData.monthlyDay||"").trim());
+        if(!Number.isSafeInteger(basisMinor)||basisMinor<0)throw new Error(m("积分参考金额必须是非负日元整数。","基準額は0以上の円整数で入力してください。","Enter a non-negative whole-yen reference amount."));
+        if(formData.mode==="rate"&&(!Number.isFinite(rate)||rate<=0||rate>100||Math.abs(rate*100-Math.round(rate*100))>1e-8))throw new Error(m("返还比例需为0.01%至100%。","還元率は0.01%〜100%で入力してください。","Enter a rate from 0.01% to 100%."));
+        if(formData.mode==="threshold"&&(!Number.isSafeInteger(stepJpy)||stepJpy<1||!Number.isSafeInteger(pointsPerStep)||pointsPerStep<1))throw new Error(m("每档消费金额和积分必须是正整数。","利用額とポイントは正の整数で入力してください。","Spend tier and points must be positive whole numbers."));
+        if(formData.timing==="after_days"&&(!Number.isSafeInteger(daysAfter)||daysAfter<1||daysAfter>365))throw new Error(m("延迟到账天数需为1至365天。","付与までの日数は1〜365日です。","Days after purchase must be 1–365."));
+        if(formData.timing==="monthly_day"&&(!Number.isSafeInteger(monthlyDay)||monthlyDay<1||monthlyDay>31))throw new Error(m("每月到账日期需为1日至31日。","毎月の付与日は1〜31日です。","Monthly credit day must be 1–31."));
+        await runAction("point_reward_correct",{transactionId:Number(transactionId),pointsAccountId:Number(formData.pointsAccountId),basisMinor,mode:formData.mode,rateBps:formData.mode==="rate"?Math.round(rate*100):0,stepJpy:formData.mode==="threshold"?stepJpy:0,pointsPerStep:formData.mode==="threshold"?pointsPerStep:0,timing:formData.timing,daysAfter:formData.timing==="after_days"?daysAfter:0,monthlyDay:formData.timing==="monthly_day"?monthlyDay:0},null,false);
+        await loadWorkspace(true);showToast(m("积分已修正。","ポイントを修正しました。","Points reward corrected."));
+      },{note:m("只调整这笔消费对应的积分返还；原消费记录保持不变。","この利用に対するポイント還元だけを調整します。元の取引は変更しません。","This adjusts only the reward for this purchase. The purchase record stays unchanged."),onReady:()=>{
+        const syncFields=()=>{
+          const selectedMode=$("#edit-mode")?.value||"rate",selectedTiming=$("#edit-timing")?.value||"immediate";
+          $$(".point-correction-rate").forEach(node=>node.hidden=selectedMode!=="rate");
+          $$(".point-correction-threshold").forEach(node=>node.hidden=selectedMode!=="threshold");
+          $$(".point-correction-days").forEach(node=>node.hidden=selectedTiming!=="after_days");
+          $$(".point-correction-monthly").forEach(node=>node.hidden=selectedTiming!=="monthly_day");
+        };
+        $("#edit-mode")?.addEventListener("change",syncFields);$("#edit-timing")?.addEventListener("change",syncFields);syncFields();
+        if(savedGroup){
+          const footer=$("#editorFooter"),label=m("按同一条件的已保存规则修正","同じ条件の保存済みルールで修正","Apply saved rules with the same condition");
+          const accounts=relatedRules.map(rule=>pointAccounts.find(row=>Number(row.id)===Number(rule.points_account_id))?.name).filter(Boolean);
+          footer.innerHTML='<p class="fineprint">'+e([sharedNote,...accounts].filter(Boolean).join(" · "))+'</p><button type="button" class="button secondary">'+e(label)+'</button>';
+          const button=footer.querySelector("button");
+          button.onclick=()=>guarded(async()=>{
+            const form=$("#editorForm");if(form.dataset.busy)return;
+            form.dataset.busy="1";button.disabled=true;$("#editorSave").disabled=true;
+            try{
+              await runAction("point_reward_correct",{transactionId:Number(transactionId),savedRuleIds:relatedRules.map(rule=>rule.rule_id),ruleRevision},null,false);
+              $("#editorDialog").close();
+            }finally{delete form.dataset.busy;button.disabled=false;$("#editorSave").disabled=false;}
+          });
+        }
+      }});
+    }
     if(action==="asset-tab"){assetTab=id;renderAssetTabs();return;}
     if(action==="finance-tab"){financialTab=id;renderModule("finance");return;}
     if(action==="settings-tab"){settingsInlineCapture?.();settingsInlineCapture=null;settingsTab=id;renderModule("settings");advanceTutorialTour(action,id);return;}
-    if(action==="backup-warning-reauthorize"){navigate("more");settingsTab="backup";moreTab="settings";renderMore();return;}
+    if(["backup-warning-reauthorize","open-backup-settings"].includes(action)){
+      navigate("more");settingsTab="backup";moreTab="settings";renderMore();
+      if(action==="backup-warning-reauthorize"&&typeof window.startGithubBackupReauth==="function"){
+        const status=String(workspace?.preferences?.autoStatus||"");
+        if(status.startsWith("GitHub ")&&!status.includes("Gitee"))await window.startGithubBackupReauth();
+      }
+      return;
+    }
     if(action==="budget-trend-mode"){financeTrendMode=id;renderModule("finance");return;}
     if(action==="module-back"){resetMorePageState();const queuePanel=document.querySelector(".queue-panel");if(queuePanel)$("#backupPage")?.append(queuePanel);renderMore();return;}
+    if(action==="payment-rules-reload"){
+      if(!await confirmOnce(m("载入最新付款规则","最新の支払ルールを読み込む","Load the latest payment rules"),m("这会放弃当前草稿。载入后可根据最新规则重新合并。","現在の下書きは破棄されます。読み込み後、最新のルールに合わせて再編集できます。","This discards the current draft. You can edit again using the latest rules.")))return;
+      await loadWorkspace(true);
+      paymentRulesDraft=deepCopy(workspace?.preferences?.paymentRules||[]);paymentRulesDraftRevision=String(workspace?.preferences?.paymentRevision||"");paymentRulesDraftDirty=false;paymentRulesConflict=false;paymentRulesActiveIndex=0;renderModule("rules");return;
+    }
     if(["payment-rules-save","rule-add","rule-remove","order-add","order-remove","order-up","order-down"].includes(action)){
       capturePaymentRulesDraft();
       const rules=paymentRulesDraft||[],[ruleIndex,orderIndex]=String(id||"").split(":").map(Number);
       if(action==="payment-rules-save"){
-        const result=await runAction("payment_rules",{profiles:deepCopy(rules),revision:workspace.preferences?.paymentRevision});
-        paymentRulesDraft=deepCopy(workspace?.preferences?.paymentRules||rules);renderModule("rules");
+        if(paymentRulesConflict){showToast(m("付款规则版本已变化。请载入最新规则并手动合并后再保存。","支払ルールの版が変わりました。最新のルールを読み込み、手動で統合してから保存してください。","The payment rules changed. Load the latest rules and merge your draft before saving."),true);return;}
+        paymentRulesDraftDirty=true;
+        const data={profiles:deepCopy(rules),revision:paymentRulesDraftRevision||workspace.preferences?.paymentRevision,_draftGeneration:paymentRulesDraftGeneration};
+        const result=await runAction("payment_rules",data);
+        paymentRulesDraft=deepCopy(rules);
+        if(!result?.queued){paymentRulesDraftDirty=false;paymentRulesDraftRevision=String(result?.revision||workspace?.preferences?.paymentRevision||paymentRulesDraftRevision||"");paymentRulesConflict=false;}
+        renderModule("rules");
         if(!result?.queued)showToast(m("付款规则已保存。","支払ルールを保存しました。","Payment rules saved."));
         return;
       }
+      paymentRulesDraftDirty=true;paymentRulesConflict=false;paymentRulesDraftGeneration++;
       if(action==="rule-add"){
         const accounts=fieldsAccount();if(!accounts.length){showToast(t("needsAccount"),true);return;}
-        rules.push({payment_method:accounts[0][0],purpose:"",currency:"",account_order:[accounts[0][0]]});
+        rules.push({payment_method:accounts[0][0],purpose:"",currency:"",allocation_mode:"split",_allocation_mode_explicit:true,account_order:[accounts[0][0]]});
+        paymentRulesActiveIndex=rules.length-1;
       }
       if(action==="rule-remove"){
         if(!Number.isInteger(ruleIndex)||!rules[ruleIndex])return;
         if(!await confirmOnce(m("删除规则","ルールを削除","Delete rule")+" "+(ruleIndex+1),m("保存后不再自动匹配此用途。","保存後、この用途を自動適用しません。","After saving, this scenario will no longer match.")))return;
         rules.splice(ruleIndex,1);
+        paymentRulesActiveIndex=Math.min(ruleIndex,Math.max(0,rules.length-1));
       }
       if(action==="order-add"){
         const rule=rules[ruleIndex];if(!rule)return;
@@ -2678,6 +3404,33 @@ async function handleMobileClick(event) {
       if(action==="order-down"){const order=rules[ruleIndex]?.account_order;if(order&&orderIndex<order.length-1)[order[orderIndex+1],order[orderIndex]]=[order[orderIndex],order[orderIndex+1]];}
       renderModule("rules");return;
     }
+    if(action==="point-rule-page"||action==="payment-rule-page"){
+      const points=action==="point-rule-page";
+      const nextIndex=Number(id);
+      const rules=points?pointRewardsDraft:paymentRulesDraft;
+      const currentIndex=points?pointRewardsActiveIndex:paymentRulesActiveIndex;
+      if(!Number.isInteger(nextIndex)||nextIndex<0||nextIndex>=(rules||[]).length||nextIndex===currentIndex)return;
+      if(points){
+        capturePointRewardsDraft();
+        pointRewardsAnimateActive=true;
+        pointRewardsActiveIndex=nextIndex;
+      }else{
+        capturePaymentRulesDraft();
+        paymentRulesActiveIndex=nextIndex;
+      }
+      renderModule(points?"points":"rules");
+      const pager=$("#modulePanel .point-rule-pager");
+      const current=pager?.querySelector('[aria-current="page"]');
+      const arrowIndex=nextIndex>currentIndex?1:0;
+      const arrow=button.classList.contains("rule-page-arrow")&&pager?.querySelectorAll(".rule-page-arrow")[arrowIndex];
+      (arrow&&!arrow.disabled?arrow:current)?.focus({preventScroll:true});
+      return;
+    }
+    if(action==="point-rules-reload"){
+      if(!await confirmOnce(m("载入最新积分返还规则","最新のポイント還元ルールを読み込む","Load the latest points reward rules"),m("这会放弃当前草稿。载入后可根据最新规则重新合并。","現在の下書きは破棄されます。読み込み後、最新のルールに合わせて再編集できます。","This discards the current draft. You can edit again using the latest rules.")))return;
+      await loadWorkspace(true);
+      pointRewardsDraft=deepCopy(workspace?.preferences?.pointRewardRules||[]);pointRewardsDraftRevision=String(workspace?.preferences?.pointRewardRevision||"");pointRewardsDraftDirty=false;pointRewardsConflict=false;pointRewardsActiveIndex=0;deleteLinkedPointRewardsDraft=workspace?.preferences?.deleteLinkedPointRewards!==false;renderModule("points");return;
+    }
     if(["point-rewards-save","point-rule-add","point-rule-remove"].includes(action)){
       capturePointRewardsDraft();
       const rules=pointRewardsDraft||[],ruleIndex=Number(id);
@@ -2686,26 +3439,42 @@ async function handleMobileClick(event) {
         const points=(cachedBootstrap?.accounts||[]).filter(account=>account.type==="points"&&account.currency==="JPY");
         if(!payments.length){showToast(m("请先添加一个付款账户。","先に支払口座を追加してください。","Add a payment account first."),true);return;}
         if(!points.length){showToast(m("请先在余额页添加积分账户。","先に残高ページでポイント口座を追加してください。","Add a points account under Balances first."),true);return;}
-        const available=payments.find(account=>!rules.some(rule=>String(rule.payment_account_id)===String(account.id)));
-        if(!available){showToast(m("每个付款账户只能添加一条返还规则。","支払口座ごとに設定できる還元ルールは1件です。","Each payment account can have one reward rule."),true);return;}
-        rules.push({payment_account_id:String(available.id),points_account_id:String(points[0].id),rate_bps:0});
+        const selectedPayment=rules[0]?.payment_account_id||payments[0].id;
+        rules.push({rule_id:crypto.randomUUID(),payment_account_id:String(selectedPayment),points_account_id:String(points[0].id),mode:"rate",rate_bps:100,rate_percent:"1.00",step_jpy:200,points_per_step:2,timing:"immediate",days_after:7,monthly_day:1,note:"",enabled:true});
+        pointRewardsDraftDirty=true;pointRewardsConflict=false;pointRewardsDraftGeneration++;pointRewardsActiveIndex=rules.length-1;pointRewardsAnimateActive=true;
         renderModule("points");return;
       }
       if(action==="point-rule-remove"){
         if(!Number.isInteger(ruleIndex)||!rules[ruleIndex])return;
-        rules.splice(ruleIndex,1);renderModule("points");return;
+        rules.splice(ruleIndex,1);pointRewardsDraftDirty=true;pointRewardsConflict=false;pointRewardsDraftGeneration++;pointRewardsActiveIndex=rules.length?Math.min(ruleIndex,rules.length-1):0;pointRewardsAnimateActive=true;renderModule("points");return;
       }
-      const normalized=[];const seen=new Set();
+      if(pointRewardsConflict){showToast(m("积分返还规则版本已变化。请载入最新规则并手动合并后再保存。","ポイント還元ルールの版が変わりました。最新のルールを読み込み、手動で統合してから保存してください。","The points reward rules changed. Load the latest rules and merge your draft before saving."),true);return;}
+      pointRewardsDraftDirty=true;
+      const normalized=[];const defaultSeen=new Set();
       for(const rule of rules){
-        const paymentId=Number(rule.payment_account_id),pointsId=Number(rule.points_account_id),rate=Number(rule.rate_percent);
-        if(!Number.isSafeInteger(paymentId)||!Number.isSafeInteger(pointsId)||!Number.isFinite(rate)||rate<=0||rate>100||Math.abs(rate*100-Math.round(rate*100))>1e-8){
-          showToast(m("请检查每条规则的付款账户、积分账户和返还比例（0.01% 至 100%，最多两位小数）。","各ルールの支払口座・ポイント口座・還元率（0.01%〜100%、小数2桁まで）を確認してください。","Check each payment account, points account, and reward rate (0.01%–100%, up to two decimals)."),true);return;
-        }
-        if(seen.has(paymentId)){showToast(m("同一个付款账户只能设置一条规则。","同じ支払口座には1件だけ設定できます。","Only one rule is allowed per payment account."),true);return;}
-        seen.add(paymentId);normalized.push({payment_account_id:paymentId,points_account_id:pointsId,rate_bps:Math.round(rate*100)});
+        const paymentId=Number(rule.payment_account_id),pointsId=Number(rule.points_account_id),mode=rule.mode||"rate",timing=rule.timing||"immediate";
+        // Loaded rules contain rate_bps; only the rule currently on screen has
+        // a rate_percent input captured into the draft. Match the renderer's
+        // fallback so hidden pages in the pager remain valid when saving all.
+        const rate=Number(rule.rate_percent??((Number(rule.rate_bps||0)>0?Number(rule.rate_bps)/100:1).toFixed(2))),stepJpy=Number(rule.step_jpy),pointsPerStep=Number(rule.points_per_step),daysAfter=Number(rule.days_after),monthlyDay=Number(rule.monthly_day);
+        const note=String(rule.note||"").trim();
+        const validAccounts=Number.isSafeInteger(paymentId)&&paymentId>0&&Number.isSafeInteger(pointsId)&&pointsId>0;
+        const validCalculation=mode==="rate"
+          ? Number.isFinite(rate)&&rate>0&&rate<=100&&Math.abs(rate*100-Math.round(rate*100))<=1e-8
+          : mode==="threshold"&&Number.isSafeInteger(stepJpy)&&stepJpy>=1&&stepJpy<=1_000_000_000&&Number.isSafeInteger(pointsPerStep)&&pointsPerStep>=1&&pointsPerStep<=1_000_000_000;
+        const validTiming=timing==="immediate"||(timing==="after_days"&&Number.isSafeInteger(daysAfter)&&daysAfter>=1&&daysAfter<=365)||(timing==="monthly_day"&&Number.isSafeInteger(monthlyDay)&&monthlyDay>=1&&monthlyDay<=31);
+        const ruleLabel=m("第"+(normalized.length+1)+"条返还规则","還元ルール "+(normalized.length+1),"Reward rule "+(normalized.length+1));
+        if(!validAccounts){showToast(ruleLabel+m("的账户选择无效，请重新选择付款账户和积分账户。","の口座選択が無効です。支払口座とポイント口座を選び直してください。"," has invalid accounts. Re-select its payment and points accounts."),true);return;}
+        if(!validCalculation){showToast(ruleLabel+(mode==="rate"?m("的返还比例无效，请输入0.01%至100%。","の還元率が無効です。0.01%〜100%で入力してください。"," has an invalid reward rate. Enter 0.01%–100%."):m("的每档金额或积分无效，请输入正整数。","の利用額またはポイント数が無効です。正の整数で入力してください。"," has an invalid spend tier or points amount. Enter positive whole numbers.")),true);return;}
+        if(!validTiming){showToast(ruleLabel+m("的到账时间设置无效，请检查延迟天数或每月日期。","の付与時期が無効です。日数または毎月の日付を確認してください。"," has invalid credit timing. Check its delay or monthly day."),true);return;}
+        if(note.length>500){showToast(ruleLabel+m("的备注不能超过500个字符。","のメモは500文字以内で入力してください。"," has a note longer than 500 characters."),true);return;}
+        if(!note){if(defaultSeen.has(paymentId)){showToast(m("同一个付款账户只能有一条不带备注的默认规则。","支払口座ごとに、条件メモのない通常ルールは1件だけ設定できます。","Each payment account can have one blank-note default rule."),true);return;}defaultSeen.add(paymentId);}
+        normalized.push({rule_id:String(rule.rule_id||crypto.randomUUID()),payment_account_id:paymentId,points_account_id:pointsId,mode,rate_bps:mode==="rate"?Math.round(rate*100):0,step_jpy:mode==="threshold"?stepJpy:0,points_per_step:mode==="threshold"?pointsPerStep:0,timing,days_after:timing==="after_days"?daysAfter:0,monthly_day:timing==="monthly_day"?monthlyDay:0,note,enabled:rule.enabled!==false});
       }
-      const result=await runAction("point_rewards",{rules:normalized});
-      pointRewardsDraft=normalized.map(rule=>({...rule,payment_account_id:String(rule.payment_account_id),points_account_id:String(rule.points_account_id),rate_percent:(rule.rate_bps/100).toFixed(2)}));
+      const result=await runAction("point_rewards",{rules:normalized,deleteLinkedPointRewards:deleteLinkedPointRewardsDraft!==false,revision:pointRewardsDraftRevision||workspace?.preferences?.pointRewardRevision,_draftGeneration:pointRewardsDraftGeneration});
+      pointRewardsDraft=normalized.map(rule=>({...rule,payment_account_id:String(rule.payment_account_id),points_account_id:String(rule.points_account_id),rate_percent:(rule.rate_bps>0?rule.rate_bps/100:1).toFixed(2),step_jpy:String(rule.step_jpy||200),points_per_step:String(rule.points_per_step||2),days_after:String(rule.days_after||7),monthly_day:String(rule.monthly_day||1),note:String(rule.note||"")}));
+      if(!result?.queued){pointRewardsDraftDirty=false;pointRewardsDraftRevision=String(result?.revision||workspace?.preferences?.pointRewardRevision||pointRewardsDraftRevision||"");pointRewardsConflict=false;}
+      deleteLinkedPointRewardsDraft=deleteLinkedPointRewardsDraft!==false;
       renderModule("points");
       if(!result?.queued)showToast(m("积分返还规则已保存。","ポイント還元ルールを保存しました。","Points reward rules saved."));
       return;
@@ -2715,7 +3484,7 @@ async function handleMobileClick(event) {
     if(action==="favorite-remove"){saveFavorites(getFavorites().filter(item=>item!==id));showToast(m("已移除常用功能","ショートカットを削除しました","Shortcut removed"));renderMore();return;}
     if(action==="favorite-add"){const values=getFavorites();if(!values.includes(id)&&values.length<8){values.push(id);saveFavorites(values);showToast(m("已添加常用功能","ショートカットを追加しました","Shortcut added"));}else if(values.length>=8)showToast(m("最多添加 8 个常用功能","ショートカットは8件までです","You can add up to 8 shortcuts"),true);favoritesEditing=false;renderMore();return;}
     if(action==="favorite")return openFavorite(id);
-    if(action==="module"){navigate("more");if(id==="rules")paymentRulesDraft=deepCopy(workspace?.preferences?.paymentRules||[]);if(id==="points")pointRewardsDraft=deepCopy(workspace?.preferences?.pointRewardRules||[]);if(["backup","categories","settings"].includes(id)){settingsTab=id==="backup"?"backup":id==="categories"?"categories":"general";moreTab="settings";}else moreTab=id;renderMore();advanceTutorialTour(action,id);return;}
+    if(action==="module"){navigate("more");if(id==="rules"){paymentRulesDraft=deepCopy(workspace?.preferences?.paymentRules||[]);paymentRulesDraftRevision=String(workspace?.preferences?.paymentRevision||"");paymentRulesDraftDirty=false;paymentRulesConflict=false;paymentRulesDraftGeneration=0;paymentRulesActiveIndex=0;}if(id==="points"){pointRewardsDraft=deepCopy(workspace?.preferences?.pointRewardRules||[]);pointRewardsDraftDirty=false;pointRewardsDraftRevision=String(workspace?.preferences?.pointRewardRevision||"");pointRewardsConflict=false;pointRewardsDraftGeneration=0;pointRewardsActiveIndex=0;deleteLinkedPointRewardsDraft=workspace?.preferences?.deleteLinkedPointRewards!==false;}if(["backup","categories","settings"].includes(id)){settingsTab=id==="backup"?"backup":id==="categories"?"categories":"general";moreTab="settings";}else moreTab=id;renderMore();advanceTutorialTour(action,id);return;}
     if(action==="add-card"){navigate("assets");assetTab="cash";renderAssetTabs();$("#accountForm").classList.remove("hidden");$("#accountForm [name=type]").value="credit";$("#accountForm [name=name]").focus();return;}
     if(action==="backup"){await runWithCloudProgress("backup","",progress=>runAction("backup",{},progress));showToast(m("备份已创建","バックアップを作成しました","Backup created"));return;}
     if(action==="scope-cancel"){backupDraft=null;if(moreTab==="settings"){settingsTab="backup";renderModule("settings");}else renderCloud();return;}
@@ -2729,14 +3498,21 @@ async function handleMobileClick(event) {
       return openForm("Gitee",[field("token",m("私人令牌 · user_info 与 projects 权限","個人トークン・user_infoとprojects権限","Personal token · user_info and projects"),"password"),field("repositoryName",m("私有仓库名称","非公開リポジトリ名","Private repository name"),"text",workspace.preferences.cloud.gitee?.repositoryName||"household-bookkeeping-data")],data=>runAction("cloud_connect",{...data,provider:"gitee"}));
     }
     if(["cloud-upload","cloud-restore","cloud-disconnect","local-restore"].includes(action)){
-      if((await outboxAll()).length)throw new Error(m("请先完成待同步记录","先に未同期記録を同期してください","Sync pending entries first"));
+      const pendingEntries=(await outboxAll()).length;
+      if(action!=="cloud-upload"&&pendingEntries)throw new Error(m("请先完成待同步记录","先に未同期記録を同期してください","Sync pending entries first"));
       const target=action==="local-restore"?id:id.toUpperCase();
-      if(!await confirmOnce(button.textContent+" · "+target,m("上传可能替换云端快照；恢复会替换当前账本并先保留完整备份。断开连接只撤销本软件保存的授权。","アップロードはクラウドを置換、復元は台帳を置換します。先に完全コピーを保存します。切断は保存済み認証を解除します。","Uploads may replace the cloud snapshot. Restore replaces this ledger after a full safety copy. Disconnect removes the stored authorization.")))return;
+      const uploadNotice=m("本次会备份网页版云端已保存的账目，可能替换备份仓库中的快照。","ウェブ版に保存済みの台帳をバックアップします。先のスナップショットは置き換わる場合があります。","This backs up the saved web ledger and may replace the snapshot in the backup repository.");
+      const pendingNotice=pendingEntries?m("本机还有 "+pendingEntries+" 条待同步记录，会保留在本机，暂不包含在本次备份中。","端末の同期待ちデータ "+pendingEntries+" 件は端末に保持され、今回のバックアップには含まれません。",pendingEntries+" pending items will remain on this device and are excluded from this backup."):"";
+      const notice=action==="cloud-upload"?[uploadNotice,pendingNotice].filter(Boolean).join(" "):m("恢复会替换当前账本并先保留完整备份。断开连接会撤销本软件保存的授权。","復元前に完全なコピーを保存します。接続の解除では保存済み認証を削除します。","A full backup is saved before restoring. Disconnect removes stored authorization.");
+      if(!await confirmOnce(button.textContent+" · "+target,notice))return;
       const map={"cloud-upload":"cloud_upload","cloud-restore":"cloud_restore","cloud-disconnect":"cloud_disconnect","local-restore":"restore_local"};
       if(action==="cloud-upload"||action==="cloud-restore"||action==="local-restore"){
         const jobAction=map[action];
-        await runWithCloudProgress(jobAction,id,progress=>runAction(jobAction,{provider:id,name:id,confirmed:true},progress));
-        showToast(action==="cloud-upload"?m("备份已上传到 "+(id==="github"?"GitHub":"Gitee"),"バックアップを "+(id==="github"?"GitHub":"Gitee")+" にアップロードしました","Backup uploaded to "+(id==="github"?"GitHub":"Gitee")):m("账本已恢复","台帳を復元しました","Ledger restored"));
+        const result=await runWithCloudProgress(jobAction,id,progress=>runAction(jobAction,{provider:id,name:id,confirmed:true},progress));
+        if(action==="cloud-upload"){
+          const provider=id==="github"?"GitHub":"Gitee";
+          showToast(result?.unchanged?m(provider+" 备份已是最新。",provider+" のバックアップは最新です。",provider+" backup is up to date."):m("备份已上传到 "+provider,"バックアップを "+provider+" にアップロードしました","Backup uploaded to "+provider));
+        }else showToast(m("账本已恢复","台帳を復元しました","Ledger restored"));
         return;
       }
       return runAction(map[action],{provider:id,name:id,confirmed:true});
@@ -2800,15 +3576,30 @@ async function handleMobileClick(event) {
       const fields=[field("card",m("信用卡","カード","Credit card"),"select",card.name,[[card.name,card.name]]),accountField("source","cash",schedule.source_name),{...dateField(),value:isPlan?planDate:workspace.date}];
       const regionLabel=regionTimeZones.find(([value])=>value===(workspace.preferences?.timeZone||"Asia/Tokyo"))?.[1]||m("日本·东京","日本・東京","Japan · Tokyo");
       const timeLabel=currentLanguage==="ja-JP"?`自動記帳時刻（${regionLabel}）`:currentLanguage==="en-US"?`Automatic ledger time (${regionLabel})`:`自动记账时间（${regionLabel}）`;
-      if(isPlan)fields.push(field("time",timeLabel,"time",schedule.due_time||"09:00"));
+      if(isPlan){
+        fields.push(field("time",timeLabel,"time",schedule.due_time||"09:00"));
+        fields.push(field("recoveryMode",m("额度恢复时间","利用可能額の回復時期","Available credit recovery"),"select",schedule.recovery_mode||"same_day",[
+          ["same_day",m("还款当天恢复（默认）","返済当日に回復（既定）","On repayment day (default)")],
+          ["next_month_day",m("下月指定日恢复","翌月の指定日に回復","On a selected day next month")],
+        ]));
+        fields.push(field("recoveryDay",m("下月几日恢复（选择下月指定日时使用）","翌月何日に回復（翌月指定日を選んだ場合）","Day next month (when selected above)"),"select",String(schedule.recovery_day||1),Array.from({length:31},(_,index)=>[String(index+1),String(index+1)])));
+      }else{
+        fields.push(field("recoveryDate",m("本笔额度恢复日期（默认还款当天）","この返済分の利用可能額回復日（既定：返済当日）","Credit recovery date for this repayment (defaults to today)"),"date",workspace.date));
+      }
       const savedAmount=schedule.amount_minor===null||schedule.amount_minor===undefined?"":plainAmount(schedule.amount_minor,card.minor_digits,card.currency);
       fields.push({...amountField("amount",t("amount"),isPlan?savedAmount:""),optional:isPlan});
       const formTitle=isPlan?(recreatingPlan?m("重新设置应还计划","返済予定を再設定","Recreate repayment plan"):m("每月应还计划","毎月の返済予定","Monthly repayment plan")):m("记录还款","返済を記録","Record repayment");
-      const planNote=recreatingPlan?m("原计划已删除或停用。填写还款账户、日期、时间和本期金额后保存，即可重新启用。只记入账本，不会实际扣款。","予定は削除または停止されています。口座・日付・時刻・今期金額を入力して保存すると再設定できます。台帳への記録のみで、実際の引落は行いません。","The previous plan was deleted or disabled. Enter the account, date, time, and amount, then save to set it up again. This only records in the ledger; no payment is made."):m("本期应还金额请手动填写；留空不会自动记账。日期已过的计划会标为错过，不会补记。此功能只记入账本，不会实际扣款；时间按所选地区执行，后台会在设定时间后的下一次检查时处理。","今月の返済額は入力してください。空欄の場合、自動記帳されません。期日を過ぎた予定は見送り扱いとなり、遡って記帳しません。帳簿への記録のみで、実際の引落は行いません。時刻は選択した地域の時刻で、設定時刻後の次回確認時に処理されます。","Enter this month's amount; blank means nothing is posted. Past-due plans are marked missed and are not backdated. This only records a ledger entry, never a bank debit. Times follow your selected region and are processed at the next background check after the selected time.");
-      return openForm(formTitle,fields,data=>runAction(isPlan?"credit_plan":"credit_repay",data),{note:isPlan?planNote:""});
+      const recoveryNote=m("额度恢复日期独立于账本还款日；选择“下月指定日”时，短月会取该月最后一天。示例：11月27日还款、12月1日恢复。这里仅调整额度显示，不改变实际还款流水。","利用可能額の回復日は台帳の返済日と別に設定できます。「翌月の指定日」は短い月では月末になります。例：11月27日に返済し、12月1日に回復。ここでは利用枠の表示だけを調整し、返済記録日は変わりません。","Credit recovery is separate from the ledger repayment date. A selected day is clamped to the last day in a shorter month. Example: repay on Nov 27 and restore on Dec 1. This changes the credit projection only; the repayment entry keeps its actual date.");
+      const note=isPlan?(recreatingPlan?m("原计划已删除或停用。填写账户、日期、时间和本期金额后保存即可重新启用。额度恢复方式默认当天；只记入账本，不会实际扣款。","予定は削除または停止されています。口座・日付・時刻・今期金額を入力して保存すると再設定できます。利用枠は既定で返済当日に回復します。実際の引落は行いません。","The previous plan was deleted or disabled. Enter the account, date, time, and period amount to restart it. Credit recovers on the repayment date by default. No bank payment is made."):m("本期应还金额请手动填写；留空不会自动记账。日期已过的计划会标为错过，不会补记。后台按所选地区时间每分钟检查一次；这里仅记本地转账，不会实际扣款。","今期の返済額は入力してください。空欄なら自動記帳しません。期日を過ぎた予定は見送り扱いとなり、遡って記帳しません。バックグラウンドで毎分、選択地域の時刻を確認します。台帳内の振替のみで、実際の引落は行いません。","Enter this period's amount; blank means no entry. Past-due plans are marked missed and are not backdated. The background checks each minute using your selected region. It records a ledger transfer only and never debits a bank.")+" "+recoveryNote):m("单次还款默认在还款当天恢复额度；你可以指定另一天。实际还款仍按上方日期记账，不会操作银行。","1回の返済では利用枠は既定で返済当日に回復します。別の日も指定できます。返済は上の日付で台帳に記録し、銀行は操作しません。","A one-time repayment restores credit on its repayment date by default; you can choose another date. The ledger transfer keeps the date above. No bank payment is made.")+" "+recoveryNote;
+      return openForm(formTitle,fields,data=>runAction(isPlan?"credit_plan":"credit_repay",data),{note,onReady:()=>{
+        if(isPlan)return;
+        const repaymentDate=$("#edit-date"),recoveryInput=$("#edit-recoveryDate");let recoveryTouched=false;
+        recoveryInput?.addEventListener("input",()=>{recoveryTouched=true;});
+        repaymentDate?.addEventListener("input",()=>{if(!recoveryTouched&&recoveryInput)recoveryInput.value=repaymentDate.value;});
+      }});
     }
     if(action==="credit-history"){
-      const history=workspace.creditHistory[id]||{};$("#editorTitle").textContent=card.name;$("#editorCancel").textContent=m("退出教程","チュートリアルを終了","Exit tutorial");$("#editorSave").classList.add("hidden");$("#editorFooter").replaceChildren();$("#editorForm").onsubmit=event=>event.preventDefault();
+      const history=workspace.creditHistory[id]||{};$("#editorTitle").textContent=card.name;$("#editorCancel").textContent=m("‹ 返回","‹ 戻る","‹ Back");$("#editorSave").classList.add("hidden");$("#editorFooter").replaceChildren();$("#editorForm").onsubmit=event=>event.preventDefault();
       $("#editorBody").innerHTML='<h3>'+m("额度快照历史","利用枠履歴","Credit snapshots")+'</h3>'+(history.snapshots||[]).map(row=>'<div class="history-snapshot"><div><strong>'+e(hiddenAmounts?"••••":row.snapshot_date)+'</strong><p>'+money(row.available_minor,card.currency,card.minor_digits)+" / "+money(row.limit_minor,card.currency,card.minor_digits)+'</p><small>'+e(row.description||row.note||row.snapshot_type)+(row.pendingSync?" · "+m("待同步","同期待ち","Sync pending"):"")+'</small></div>'+(row.pendingSync?"":b("credit-restore",m("恢复","復元","Restore"),id+":"+row.snapshot_type+":"+row.id))+'</div>').join("")+'<h3>'+m("信用卡流水","カード取引","Card activity")+'</h3>'+(history.transactions||[]).map(row=>'<div class="report-row"><span>'+e(hiddenAmounts?"••••":row.occurred_on)+" · "+e(row.description)+'</span><b>'+money(row.card_amount_minor,card.currency,card.minor_digits)+'</b></div>').join("");$("#editorDialog").showModal();$("#editorDialog").addEventListener("close",()=>$("#editorSave").classList.remove("hidden"),{once:true});return;
     }
     if(action==="credit-restore"){const [accountId,snapshotType,snapshotId]=id.split(":");if(await confirmOnce(m("恢复额度快照","利用枠を復元","Restore credit snapshot"),m("移除较新的快照，保留账目；操作前会备份。","新しい枠履歴を削除し取引は保持。先にバックアップします。","Newer snapshots will be removed; entries stay. A backup is made first."))){await runAction("restore_credit",{accountId,snapshotType,snapshotId,confirmed:true});$("#editorDialog").close();}return;}
@@ -2857,13 +3648,15 @@ async function handleMobileClick(event) {
     if(action==="category-edit"){const row=cachedBootstrap.categories[Number(id)];return openForm(m("类别显示名","カテゴリ表示名","Category display name"),[field("language",m("语言","言語","Language"),"select",currentLanguage,[["zh-CN","简体中文"],["ja-JP","日本語"],["en-US","English"]]),field("name",m("显示名","表示名","Display name"),"text",row.display_name)],data=>{const change={...data,id:row.id};return stageTutorialCategory("category_translation",change)||runAction("category_translation",change);});}
     if(action==="tx-detail"){
       const row=findTransactionById(id);if(!row)return;
-      $("#editorTitle").textContent=m("账单详情","取引の詳細","Entry details");$("#editorCancel").textContent=m("退出教程","チュートリアルを終了","Exit tutorial");$("#editorSave").classList.add("hidden");$("#editorFooter").replaceChildren();$("#editorForm").onsubmit=event=>event.preventDefault();
+      $("#editorTitle").textContent=m("账单详情","取引の詳細","Entry details");$("#editorCancel").textContent=m("‹ 返回","‹ 戻る","‹ Back");$("#editorSave").classList.add("hidden");$("#editorFooter").replaceChildren();$("#editorForm").onsubmit=event=>event.preventDefault();
       const sign=row.kind==="income"?"+":row.kind==="expense"?"−":"";
       const pendingNote=row.pendingSync?'<p class="fineprint" role="status">'+(row.conflict?m("同步冲突，记录仍保留在本机，暂时不能编辑或删除。","同期競合のため、この端末に記録を保持しています。編集・削除はできません。","Sync conflict: this entry is safe on this device, but cannot be edited or deleted yet."):m("这笔记录已保存在本机，正在云端同步；同步完成后即可编辑或删除。","この記録は端末に保存済みで、クラウドへ同期中です。完了後に編集・削除できます。","Saved on this device and syncing to the cloud. Editing and deletion will be available after sync."))+'</p>':"";
       const pendingDeleteNote=row.pendingDelete?'<p class="fineprint" role="status">'+(row.pendingDeleteDispatched?m("删除任务已交给云端；云端会先备份再删除，关闭网页不会中断。","削除タスクはクラウドに送信済みです。先にバックアップしてから削除します。ページを閉じても処理は続きます。","The cloud accepted the deletion task. It will back up the ledger before deleting; closing this page will not stop it."):row.pendingDeleteSending?m("正在确认云端是否已接收。为避免重复操作，确认期间暂不能撤销。","クラウドが受け付けたか確認中です。重複処理を避けるため確認中は取り消せません。","Checking whether the cloud accepted it. Undo is paused until the status is known."):m("这笔账已在本机标为待删除。云端接收前可以撤销。","この取引は端末で削除待ちになっています。クラウド送信前なら取り消せます。","Marked for deletion on this device. You can undo before the cloud accepts it."))+(row.pendingDeleteError?"<br>"+e(row.pendingDeleteError):"")+'</p>':"";
+      const canCorrectReward=row.kind==="expense"&&row.balance_effect==="posted"&&String(row.needs_review)!=="1"
+        &&(workspace?.preferences?.pointRewardRules||[]).some(rule=>rule.enabled!==false&&Number(rule.payment_account_id)===Number(row.account_id));
       const actions=row.pendingDelete
         ? (!row.pendingDeleteSending?'<div class="button-row">'+b("queue-undo-delete",m("撤销删除","削除を取り消す","Undo deletion"),row.pendingDeleteOpId,"button secondary")+'</div>':"")
-        : row.pendingSync?"":'<div class="button-row">'+(row.needs_review==="1"?b("tx-review",m("核对并确认","確認する","Review & confirm"),id):"")+b("tx-edit",m("编辑账单","取引を編集","Edit entry"),id)+b("tx-delete",m("删除这笔账","取引を削除","Delete this entry"),id,"button danger-text")+'</div>';
+        : row.pendingSync?"":'<div class="button-row">'+(row.needs_review==="1"?b("tx-review",m("核对并确认","確認する","Review & confirm"),id):"")+b("tx-edit",m("编辑账单","取引を編集","Edit entry"),id)+(canCorrectReward?b("point-reward-correct-transaction",m("修正积分","ポイント修正","Correct rewards"),id):"")+b("tx-delete",m("删除这笔账","取引を削除","Delete this entry"),id,"button danger-text")+'</div>';
       $("#editorBody").innerHTML='<strong class="detail-amount kind-'+e(row.kind)+'">'+sign+money(row.amount_minor,row.currency,row.currency_minor_digits)+'</strong><p class="prewrap">'+e(transactionDisplayDescription(row))+'</p>'+["occurred_on","category_name","account_name","to_account_name","balance_effect"].map(key=>row[key]?'<div class="report-row"><span>'+e({occurred_on:t("date"),category_name:t("category"),account_name:t("fromAccount"),to_account_name:t("toAccount"),balance_effect:t("status")}[key])+'</span><strong>'+e(row[key])+'</strong></div>':"").join("")+pendingNote+pendingDeleteNote+actions;
       $("#editorDialog").showModal();$("#editorDialog").addEventListener("close",()=>$("#editorSave").classList.remove("hidden"),{once:true});return;
     }
@@ -2907,10 +3700,14 @@ async function handleMobileClick(event) {
     }
     if(action==="tx-delete"){
       const row=findTransactionById(id);if(!row||row.pendingDelete)return;
-      if(await confirmOnce(m("删除账目：","取引を削除：","Delete entry: ")+row.description,m("账目会先在本机标为“待删除”，几秒内可撤销；云端接收后会先备份再删除，届时无法撤销。账户余额与额度会重新计算。","取引はまず端末で「削除待ち」になり、数秒間は取り消せます。クラウド受付後、バックアップしてから削除し、その後は取り消せません。残高と利用枠を再計算します。","The entry will be marked pending on this device and can be undone for a few seconds. After the cloud accepts it, a backup is made before deletion and it can no longer be undone. Balances and credit limits are recalculated."))){
+      const deleteLinkedRewards=workspace?.preferences?.deleteLinkedPointRewards!==false;
+      const pointDeleteNotice=deleteLinkedRewards
+        ?m("关联的已到账积分会一并删除，待到账计划会取消。","関連する付与済みポイントも削除し、未付与の予定は取り消します。","Linked credited points will also be deleted; pending reward plans will be canceled.")
+        :m("关联的已到账积分会保留为独立记录，待到账计划会取消。","関連する付与済みポイントは独立した記録として残り、未付与の予定は取り消します。","Linked credited points will remain as independent records; pending reward plans will be canceled.");
+      if(await confirmOnce(m("删除账目：","取引を削除：","Delete entry: ")+row.description,m("账目会先在本机标为“待删除”，几秒内可撤销；云端接收后会先备份再删除，届时无法撤销。账户余额与额度会重新计算。","取引はまず端末で「削除待ち」になり、数秒間は取り消せます。クラウド受付後、バックアップしてから削除し、その後は取り消せません。残高と利用枠を再計算します。","The entry will be marked pending on this device and can be undone for a few seconds. After the cloud accepts it, a backup is made before deletion and it can no longer be undone. Balances and credit limits are recalculated.")+" "+pointDeleteNotice)){
         if(window.confirmBeforeQueuedOperation&&!await window.confirmBeforeQueuedOperation())return;
         const operation=newOperation("pending_delete",{id:String(row.id),baseRevision:String(workspace?.revision||cachedBootstrap?.revision||"")});
-        const item={...operation,rowSnapshot:deepCopy(row),notBefore:Date.now()+3500,serverAccepted:false,dispatchStarted:false};
+        const item={...operation,rowSnapshot:deepCopy(row),pointRewardDeletePreview:capturePointRewardDeletePreview(row.id,deleteLinkedRewards),notBefore:Date.now()+3500,serverAccepted:false,dispatchStarted:false};
         await outboxPut(item);
         applyPendingDeletePreview(item,true);
         await persistPendingDeletePreview();
@@ -2974,7 +3771,7 @@ renderAll=async function(){await baseRenderAll();await applyPendingAgentPreviews
 const baseShowLoggedIn=showLoggedIn;
 showLoggedIn=function(){baseShowLoggedIn(); if(currentUser){const owner=currentUser.id,restore=(async()=>{try{const sessionId=await ensureChatSessionId(owner),saved=await cacheGet(chatCacheKey(owner,"ledger_query",sessionId));if(currentUser?.id===owner&&localStorage.getItem(chatSessionKey(owner))===sessionId&&Array.isArray(saved)){chats.ledger_query=saved;renderAgent();}}catch{}})();chatRestoreLoads.set(owner,restore);for(const agent of ["bookkeeping","food_health"])cacheGet("chat:"+owner+":"+agent).then(saved=>{if(currentUser?.id===owner&&saved){chats[agent]=saved;}});} renderNavigation();renderAgent();if(!workspace||workspaceOwner!==currentUser?.id)loadWorkspace();else renderMobile();};
 const baseShowLoggedOut=showLoggedOut;
- showLoggedOut=function(){setTutorialPageLocked(false);clearTutorialSpotlight();baseShowLoggedOut();workspaceEpoch++;workspaceLoading=null;workspace=null;workspaceOwner="";firstRunSetupReplay=false;firstRunSetupDraft=null;tutorialTour=null;firstRunTourStarted=false;ledgerRangeRows=null;backupDraft=null;settingsDraft=null;settingsInlineCapture=null;settingsTab="general";reportDate="";chats={bookkeeping:[],food_health:[],ledger_query:[]};attachments=[];activeJob="";activeJobAgent="";const queuePanel=document.querySelector(".queue-panel");if(queuePanel)$("#backupPage")?.append(queuePanel);document.querySelectorAll("dialog[open]").forEach(dialog=>dialog.close());$("#editorBody").replaceChildren();for(const id of ["accountGrid","ledgerList","page-home","creditPanel","fixedPanel","modulePanel","cloudControls"])$("#"+id)?.replaceChildren();renderAgent();};
+ showLoggedOut=function(){setTutorialPageLocked(false);clearTutorialSpotlight();baseShowLoggedOut();workspaceEpoch++;workspaceLoading=null;workspace=null;workspaceOwner="";firstRunSetupReplay=false;firstRunSetupDraft=null;tutorialTour=null;firstRunTourStarted=false;ledgerRangeRows=null;backupDraft=null;settingsDraft=null;settingsInlineCapture=null;settingsTab="general";reportDate="";pointCalendarAccountId="";pointCalendarMonth="";pointCalendarData=null;pointCalendarLoadingKey="";pointCalendarErrorKey="";chats={bookkeeping:[],food_health:[],ledger_query:[]};attachments=[];activeJob="";activeJobAgent="";const queuePanel=document.querySelector(".queue-panel");if(queuePanel)$("#backupPage")?.append(queuePanel);document.querySelectorAll("dialog[open]").forEach(dialog=>dialog.close());$("#editorBody").replaceChildren();for(const id of ["accountGrid","ledgerList","page-home","creditPanel","fixedPanel","modulePanel","cloudControls"])$("#"+id)?.replaceChildren();renderAgent();};
 const baseApplyLanguage=applyLanguage;
 applyLanguage=function(){baseApplyLanguage();renderMobile();renderAgent();renderAccountViewControls();};
 renderTransactions=renderMobileTransactions;

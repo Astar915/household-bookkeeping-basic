@@ -305,7 +305,10 @@ def merge_isolated_database(
         updates: dict[str, list[tuple[tuple[Any, ...], tuple[Any, ...]]]] = {}
         allowed_tables = {
             "fx_rates", "transactions", "food_purchase_items",
-            "credit_limit_recovery_points",
+            "credit_limit_recovery_points", "point_reward_schedules",
+            "point_reward_schedule_extras",
+            "credit_repayment_rules", "credit_repayment_periods",
+            "credit_repayment_recovery_policies", "credit_repayment_recoveries",
         }
         for table, (columns, primary_key, baseline_rows) in baseline_state.items():
             candidate_columns, candidate_key, candidate_rows = candidate_state[table]
@@ -352,7 +355,14 @@ def merge_isolated_database(
         # Apply removals from child to parent, then updates, then additions
         # from parent to child. This preserves the app's supported request
         # changes while keeping them inside one transaction.
-        delete_order = ("food_purchase_items", "credit_limit_recovery_points", "transactions", "fx_rates")
+        delete_order = (
+            "food_purchase_items", "credit_limit_recovery_points",
+            "credit_repayment_recoveries", "credit_repayment_periods",
+            "credit_repayment_recovery_policies", "credit_repayment_rules",
+            "point_reward_schedule_extras", "point_reward_schedules",
+            "point_calendar_manual_schedules",
+            "transactions", "fx_rates",
+        )
         for table in delete_order:
             keys = deletions.get(table, [])
             if not keys:
@@ -367,7 +377,13 @@ def merge_isolated_database(
                     f'DELETE FROM "{escaped_table}" WHERE {where}', key
                 )
 
-        for table in ("fx_rates", "transactions", "credit_limit_recovery_points", "food_purchase_items", "settings"):
+        for table in (
+            "fx_rates", "transactions", "credit_repayment_rules", "credit_repayment_periods",
+            "credit_repayment_recovery_policies", "credit_repayment_recoveries",
+            "credit_limit_recovery_points", "food_purchase_items",
+            "point_reward_schedules", "point_reward_schedule_extras", "settings",
+            "point_calendar_manual_schedules",
+        ):
             for key, row in updates.get(table, []):
                 columns, primary_key, _ = baseline_state[table]
                 key_columns = set(primary_key)
@@ -385,7 +401,13 @@ def merge_isolated_database(
                     (*values, *key),
                 )
 
-        for table in ("fx_rates", "transactions", "credit_limit_recovery_points", "food_purchase_items", "settings"):
+        for table in (
+            "fx_rates", "transactions", "credit_repayment_rules", "credit_repayment_periods",
+            "credit_repayment_recovery_policies", "credit_repayment_recoveries",
+            "credit_limit_recovery_points", "food_purchase_items",
+            "point_reward_schedules", "point_reward_schedule_extras", "settings",
+            "point_calendar_manual_schedules",
+        ):
             rows = additions.get(table, [])
             if not rows:
                 continue

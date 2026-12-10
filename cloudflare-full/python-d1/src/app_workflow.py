@@ -2,18 +2,22 @@
 from __future__ import annotations
 
 import json
+import hashlib
+from asyncio import sleep
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 
 from workers import fetch
 
 from ledger_runtime import execute_action, load_mobile_config
+from d1_snapshot_store import SnapshotConflict
 from secret_crypto import encrypt_text
 from model_jobs import (
     MAX_CLOUD_BUNDLE_BYTES,
     MAX_FX_RESPONSE_BYTES,
     MAX_MODEL_RESPONSE_BYTES,
     ModelRequestRequired,
+    claim_image_model_dispatch,
     cleanup_job_private_state,
     load_job_payload,
     load_model_replies,
@@ -44,6 +48,136 @@ def _json_result(job):
         return json.loads(str(_field(job, "result_json") or "{}"))
     except (TypeError, ValueError):
         return {"error": "后台操作结果无法读取，请刷新并核对账本。"}
+
+
+async def _save_point_reward_warnings(database, env, user_id: str,
+                                      transaction_ids: list[int], message: str) -> None:
+    from secret_crypto import encrypt_text
+
+    ids = list(dict.fromkeys(int(value) for value in transaction_ids
+                             if isinstance(value, int) and not isinstance(value, bool) and value > 0))
+    if not ids:
+        return
+    config = await load_mobile_config(database, env, user_id)
+    warnings = config.get("pointRewardWarnings", [])
+    if not isinstance(warnings, list):
+        warnings = []
+    now = _now()
+    kept = [row for row in warnings if not isinstance(row, dict)
+            or not set(ids).intersection(int(value) for value in row.get("transactionIds", [])
+                                         if str(value).isdigit())]
+    kept.extend({
+        "id": f"point-{transaction_id}",
+        "transactionIds": [transaction_id],
+        "message": message,
+        "createdAt": now,
+    } for transaction_id in ids)
+    config["pointRewardWarnings"] = kept[-100:]
+    encoded = json.dumps(config, ensure_ascii=False, separators=(",", ":"))
+    encrypted = await encrypt_text(encoded, str(env.TOKEN_ENCRYPTION_KEY),
+                                   "user:" + user_id + ":mobile-config")
+    await database.prepare(
+        "INSERT INTO user_secrets(user_id,secret_name,encrypted_value,updated_at) VALUES(?,'mobile-config',?,?) "
+        "ON CONFLICT(user_id,secret_name) DO UPDATE SET encrypted_value=excluded.encrypted_value,updated_at=excluded.updated_at"
+    ).bind(user_id, encrypted, now).run()
+
+
+def _transaction_ids(action: str, data: dict, result: dict) -> list[int]:
+    values = []
+    direct = result.get("transactionIds")
+    if isinstance(direct, list):
+        values.extend(direct)
+    if isinstance(result.get("transactionId"), (str, int)):
+        values.append(result["transactionId"])
+    if action == "sync":
+        for item in result.get("results", []) if isinstance(result.get("results"), list) else []:
+            if not isinstance(item, dict):
+                continue
+            if isinstance(item.get("transactionId"), (str, int)):
+                values.append(item["transactionId"])
+            if isinstance(item.get("transactionIds"), list):
+                values.extend(item["transactionIds"])
+    if action == "edit_transaction" and not values:
+        values.append(data.get("id"))
+    result_ids = []
+    for value in values:
+        try:
+            transaction_id = int(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if transaction_id > 0 and transaction_id not in result_ids:
+            result_ids.append(transaction_id)
+    return result_ids[:500]
+
+
+async def dispatch_point_reward_agent(database, env, user_id: str, parent_operation_id: str,
+                                      source_text: str, transaction_ids: list[int]) -> None:
+    """Queue an independent points-agent Workflow only when note rules apply."""
+    if not transaction_ids:
+        return
+    from ledger_runtime import LedgerWorkspace
+    from bookkeeping.storage import Database
+
+    state = await LedgerWorkspace.open(database, user_id)
+    try:
+        db = Database(state.root / "ledgers" / f"{user_id}.sqlite3")
+        try:
+            db.initialize()
+            try:
+                configured = json.loads(db.get_setting("point_reward_rules_v1", "[]"))
+            except (TypeError, ValueError):
+                configured = []
+            conditional_accounts = set()
+            for rule in configured if isinstance(configured, list) else []:
+                if not isinstance(rule, dict) or rule.get("enabled", True) is False:
+                    continue
+                note = str(rule.get("note") or "").strip()
+                try:
+                    payment_id = int(rule.get("payment_account_id"))
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if note:
+                    conditional_accounts.add(payment_id)
+            pending_ids = []
+            for transaction_id in transaction_ids:
+                row = db.connection.execute(
+                    "SELECT id,kind,account_id,balance_effect,needs_review,source FROM transactions WHERE id=?",
+                    (transaction_id,),
+                ).fetchone()
+                if (row is not None and row["kind"] == "expense" and row["account_id"] is not None
+                        and row["balance_effect"] == "posted" and not bool(row["needs_review"])
+                        and not str(row["source"] or "").startswith("auto_point_reward:")
+                        and int(row["account_id"]) in conditional_accounts):
+                    pending_ids.append(int(row["id"]))
+        finally:
+            db.close()
+    finally:
+        state.cleanup()
+    if not pending_ids:
+        return
+
+    from api import _start_job
+    for offset in range(0, len(pending_ids), 50):
+        batch = pending_ids[offset:offset + 50]
+        suffix = hashlib.sha256(
+            f"{parent_operation_id}:{','.join(map(str, batch))}".encode("utf-8")
+        ).hexdigest()[:36]
+        operation_id = "points-" + suffix
+        try:
+            queued = await _start_job(database, env, {"id": user_id}, {
+                "action": "point_reward_agent",
+                "data": {"transactionIds": batch, "sourceText": str(source_text or "")[:24000]},
+                "opId": operation_id,
+            })
+            if queued.get("state") not in {"running", "done"}:
+                await _save_point_reward_warnings(
+                    database, env, user_id, batch, "积分后台任务未能启动，请联系管理员或手动修正。",
+                )
+        except Exception as exc:
+            print(f"Points-agent dispatch failed ({type(exc).__name__}).")
+            await _save_point_reward_warnings(
+                database, env, user_id, batch, "积分后台任务未能启动，请联系管理员或手动修正。",
+            )
 
 
 async def _read_job(database, user_id: str, operation_id: str):
@@ -249,16 +383,23 @@ async def advance_job(database, env, user_id: str, operation_id: str):
 
         await _ensure_active(database, user_id, operation_id)
         try:
-            await execute_action(
-                database, env, user_id, action, data, operation_id,
-                provider_replies=replies, expected_revision=expected_revision,
-                request_now=request_now,
-            )
+            for attempt in range(3):
+                try:
+                    await execute_action(
+                        database, env, user_id, action, data, operation_id,
+                        provider_replies=replies, expected_revision=expected_revision,
+                        request_now=request_now,
+                    )
+                    break
+                except SnapshotConflict:
+                    if action != "point_reward_agent" or attempt == 2:
+                        raise
+                    await sleep(0.2 * (attempt + 1))
         except ModelRequestRequired as request_required:
             if action not in {
                 "agent", "agent_prepare", "cloud_connect", "github_auth", "cloud_upload", "cloud_auto_sync",
                 "cloud_restore", "startup_pull", "sync", "process_scheduled",
-                "reconcile", "recurring", "run_due", "edit_transaction",
+                "reconcile", "recurring", "run_due", "edit_transaction", "point_reward_agent",
             }:
                 raise RuntimeError("此操作意外要求外部服务请求，本次没有写入账本。")
             envelope = request_required.envelope
@@ -282,7 +423,7 @@ async def advance_job(database, env, user_id: str, operation_id: str):
             if len(saved) > call_index:
                 existing = saved[call_index]
                 if (existing["requestHash"] != envelope["requestHash"]
-                        or saved_revision != envelope["ledgerRevision"]):
+                        or (action != "point_reward_agent" and saved_revision != envelope["ledgerRevision"])):
                     raise RuntimeError("外部服务响应与当前账本请求不匹配；本次没有写入。")
                 return {"state": "continue"}
             if len(saved) != call_index:
@@ -295,6 +436,11 @@ async def advance_job(database, env, user_id: str, operation_id: str):
                 if action in {"sync", "process_scheduled", "run_due"}
                 else MAX_MODEL_RESPONSE_BYTES
             )
+            if (
+                action == "agent_prepare" and data.get("images") and envelope["method"] == "POST"
+                and not await claim_image_model_dispatch(database, user_id, operation_id, envelope)
+            ):
+                raise RuntimeError("这次图片识别未能确认模型回复，账本没有提交。请重新发送图片。")
             status, body, response_headers = await _provider_fetch(envelope, max_bytes=response_limit)
             active, _latest = await _ensure_active(database, user_id, operation_id)
             if not active:
@@ -313,6 +459,22 @@ async def advance_job(database, env, user_id: str, operation_id: str):
             # make the foreground operation wait for the provider upload.
             from scheduled import dispatch_queued_backup
             await dispatch_queued_backup(database, env, user_id)
+            completed_result = _json_result(latest)
+            if (action in {"agent", "edit_transaction", "sync"}
+                    or (action == "agent_prepare" and completed_result.get("cloudCommitted") is True)):
+                transaction_ids = _transaction_ids(action, data, completed_result)
+                if action == "sync":
+                    descriptions = []
+                    for operation in data.get("operations", []) if isinstance(data.get("operations"), list) else []:
+                        item = operation.get("data") if isinstance(operation, dict) else None
+                        if isinstance(item, dict) and item.get("description"):
+                            descriptions.append(str(item["description"])[:500])
+                    source_text = "\n".join(descriptions)[:24000]
+                else:
+                    source_text = str(data.get("text") or data.get("description") or "")[:24000]
+                await dispatch_point_reward_agent(
+                    database, env, user_id, operation_id, source_text, transaction_ids,
+                )
         await cleanup_job_private_state(database, user_id, operation_id)
         return {"state": str(_field(latest, "state")), "result": _json_result(latest)}
     except Exception as exc:
@@ -326,11 +488,45 @@ async def advance_job(database, env, user_id: str, operation_id: str):
         )
         safe_detail = f"; {str(exc)[:180]}" if type(exc).__name__ == "IntegrityError" else ""
         print(f"App job failed ({type(exc).__name__}) at {locations}{safe_detail}.")
+        if action == "point_reward_agent":
+            ids = data.get("transactionIds", []) if isinstance(data, dict) else []
+            transaction_ids = []
+            for value in ids if isinstance(ids, list) else []:
+                try:
+                    number = int(value)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if number > 0 and number not in transaction_ids:
+                    transaction_ids.append(number)
+            exception_name = type(exc).__name__
+            detail = str(exc).casefold()
+            if "日元参考汇率" in detail:
+                warning_message = "积分参考汇率缺失，请核对这笔消费的金额后点击修正。"
+            elif exception_name == "SnapshotConflict" or "账本已更新" in detail:
+                warning_message = "积分判断期间账本有更新，请刷新后重试或点击修正。"
+            elif exception_name in {"NaturalLanguageError", "HTTPError", "URLError", "TimeoutError"} or any(
+                marker in detail for marker in ("api认证失败", "模型处理超时", "无法连接api", "积分智能判断")
+            ):
+                warning_message = "积分自动判断失败，请检查 Agent 的模型服务设置后点击修正。"
+            else:
+                warning_message = "积分后台处理异常，请联系管理员或点击修正。"
+            try:
+                await _save_point_reward_warnings(
+                    database, env, user_id, transaction_ids, warning_message,
+                )
+            except Exception as warning_error:
+                print(f"Could not persist points warning ({type(warning_error).__name__}).")
+        backup_failure_message = None
         if action in {"cloud_upload", "cloud_auto_sync"}:
             try:
-                from backup_status import backup_warning_kind, classify_backup_failure
+                from backup_status import backup_warning_kind, classify_backup_job_failure
                 provider = str(data.get("provider", "github")).lower() if action == "cloud_upload" else "github"
-                kind, backup_message = classify_backup_failure(provider, exc)
+                kind, backup_message = classify_backup_job_failure(action, data, provider, exc)
+                backup_failure_message = backup_message
+                original = await database.prepare(
+                    "SELECT updated_at FROM user_secrets WHERE user_id=? AND secret_name='mobile-config'"
+                ).bind(user_id).first()
+                original_timestamp = _field(original, "updated_at") if original is not None else None
                 config = await load_mobile_config(database, env, user_id)
                 config["autoStatus"] = backup_message
                 config["autoStatusKind"] = backup_warning_kind([kind])
@@ -340,12 +536,21 @@ async def advance_job(database, env, user_id: str, operation_id: str):
                 )
                 await database.prepare(
                     "INSERT INTO user_secrets(user_id,secret_name,encrypted_value,updated_at) "
-                    "VALUES(?,'mobile-config',?,?) ON CONFLICT(user_id,secret_name) DO UPDATE SET "
-                    "encrypted_value=excluded.encrypted_value,updated_at=excluded.updated_at"
-                ).bind(user_id, encrypted, _now()).run()
+                    "SELECT ?,'mobile-config',?,? "
+                    "WHERE (?=0 OR NOT EXISTS (SELECT 1 FROM user_secrets "
+                    "WHERE user_id=? AND secret_name='github-sync' AND updated_at>?)) "
+                    "ON CONFLICT(user_id,secret_name) DO UPDATE SET "
+                    "encrypted_value=excluded.encrypted_value,updated_at=excluded.updated_at "
+                    "WHERE user_secrets.updated_at=?"
+                ).bind(
+                    user_id, encrypted, _now(), int(provider == "github" and kind == "reauthorize"),
+                    user_id, request_now.isoformat(), original_timestamp,
+                ).run()
             except Exception as status_error:
                 print(f"Could not persist cloud backup warning ({type(status_error).__name__}).")
-        if isinstance(exc, (ValueError, RuntimeError)):
+        if backup_failure_message:
+            message = backup_failure_message
+        elif isinstance(exc, (ValueError, RuntimeError)):
             message = str(exc)
         else:
             # Keep exception messages private: provider errors can contain

@@ -14,6 +14,7 @@ from urllib.request import Request
 
 JOB_CHUNK_BYTES = 192 * 1024
 JOB_BATCH_CHUNKS = 8
+MODEL_DISPATCH_GENERATION_PREFIX = "dispatch_"
 MAX_MODEL_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_CLOUD_BUNDLE_BYTES = 60_000_000
 MAX_FX_RESPONSE_BYTES = 256_000
@@ -310,6 +311,8 @@ async def load_model_replies(database, env, user_id: str, operation_id: str):
             raise ValueError("模型请求记录顺序或账本版本校验失败。")
         base_revision = revision
         generation = str(_field(row, "generation_id"))
+        if generation.startswith(MODEL_DISPATCH_GENERATION_PREFIX):
+            raise RuntimeError("图片识别请求已开始，但未能确认模型回复。账本没有提交，请重新发送图片。")
         response = await database.prepare(
             "SELECT chunk_index,ciphertext FROM app_job_model_call_chunks "
             "WHERE user_id=? AND operation_id=? AND call_index=? AND generation_id=? ORDER BY chunk_index"
@@ -339,6 +342,23 @@ async def load_model_replies(database, env, user_id: str, operation_id: str):
     return replies, base_revision
 
 
+async def claim_image_model_dispatch(database, user_id: str, operation_id: str, envelope: dict[str, Any]) -> bool:
+    """Persist a reservation before sending a vision POST across the network."""
+    result = await database.prepare(
+        "INSERT INTO app_job_model_calls(user_id,operation_id,call_index,request_hash,ledger_revision,"
+        "generation_id,response_status,response_bytes,chunk_count,created_at) "
+        "SELECT ?,?,?,?,?,?,0,0,0,? WHERE EXISTS "
+        "(SELECT 1 FROM app_jobs WHERE user_id=? AND operation_id=? AND state='running' AND cancel_requested=0) "
+        "ON CONFLICT(user_id,operation_id,call_index) DO NOTHING"
+    ).bind(
+        user_id, operation_id, int(envelope["callIndex"]), str(envelope["requestHash"]),
+        str(envelope["ledgerRevision"]), MODEL_DISPATCH_GENERATION_PREFIX + uuid.uuid4().hex,
+        _now(), user_id, operation_id,
+    ).run()
+    meta = _field(result, "meta")
+    return int(_field(meta, "changes") or 0) == 1
+
+
 async def save_model_response(database, env, user_id: str, operation_id: str,
                               envelope: dict[str, Any], status: int, body: bytes,
                               *, max_bytes: int = MAX_MODEL_RESPONSE_BYTES,
@@ -354,21 +374,25 @@ async def save_model_response(database, env, user_id: str, operation_id: str,
         "SELECT request_hash,ledger_revision,generation_id,chunk_count FROM app_job_model_calls "
         "WHERE user_id=? AND operation_id=? AND call_index=?"
     ).bind(user_id, operation_id, index).first()
+    reservation = None
     if existing is not None:
         if (str(_field(existing, "request_hash")) != request_hash
                 or str(_field(existing, "ledger_revision")) != revision):
             raise ValueError("模型响应与当前账本版本不匹配。")
-        saved_chunks = await database.prepare(
-            "SELECT COUNT(*) AS chunk_count FROM app_job_model_call_chunks "
-            "WHERE user_id=? AND operation_id=? AND call_index=? AND generation_id=?"
-        ).bind(user_id, operation_id, index, str(_field(existing, "generation_id"))).first()
-        if int(_field(saved_chunks, "chunk_count")) == int(_field(existing, "chunk_count")):
-            return
-        # A worker can be interrupted between bounded chunk batches. Remove
-        # that incomplete response (cascade deletes its chunks) and rewrite it.
-        await database.prepare(
-            "DELETE FROM app_job_model_calls WHERE user_id=? AND operation_id=? AND call_index=?"
-        ).bind(user_id, operation_id, index).run()
+        previous_generation = str(_field(existing, "generation_id"))
+        if previous_generation.startswith(MODEL_DISPATCH_GENERATION_PREFIX):
+            reservation = previous_generation
+        else:
+            saved_chunks = await database.prepare(
+                "SELECT COUNT(*) AS chunk_count FROM app_job_model_call_chunks "
+                "WHERE user_id=? AND operation_id=? AND call_index=? AND generation_id=?"
+            ).bind(user_id, operation_id, index, previous_generation).first()
+            if int(_field(saved_chunks, "chunk_count")) == int(_field(existing, "chunk_count")):
+                return
+            # Repair an incomplete response from a bounded chunk batch.
+            await database.prepare(
+                "DELETE FROM app_job_model_calls WHERE user_id=? AND operation_id=? AND call_index=?"
+            ).bind(user_id, operation_id, index).run()
 
     generation = HTTP_RECORD_GENERATION_PREFIX + uuid.uuid4().hex
     key = str(env.TOKEN_ENCRYPTION_KEY)
@@ -395,7 +419,13 @@ async def save_model_response(database, env, user_id: str, operation_id: str,
     ).bind(user_id, operation_id, index, request_hash, revision, generation,
           int(status), len(body), len(chunks), _now())
     first_batch_end = min(JOB_BATCH_CHUNKS, len(statements))
-    await database.batch([descriptor, *statements[:first_batch_end]])
+    first_batch = [descriptor, *statements[:first_batch_end]]
+    if reservation is not None:
+        first_batch.insert(0, database.prepare(
+            "DELETE FROM app_job_model_calls "
+            "WHERE user_id=? AND operation_id=? AND call_index=? AND generation_id=?"
+        ).bind(user_id, operation_id, index, reservation))
+    await database.batch(first_batch)
     for offset in range(first_batch_end, len(statements), JOB_BATCH_CHUNKS):
         await database.batch(statements[offset:offset + JOB_BATCH_CHUNKS])
     chosen = await database.prepare(

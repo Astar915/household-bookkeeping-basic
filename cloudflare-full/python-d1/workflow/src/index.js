@@ -60,10 +60,22 @@ export class AppJobWorkflow extends WorkflowEntrypoint {
         const diagnostic=match?`（${match[1]}：${match[2]}）`:"";
         const detail=status?`（HTTP ${status}）`:"";
         const actionMessage=action==="agent_prepare"
-          ?"本次图片记账未提交，账本没有因此修改。"
+          ?"本次记账未提交，账本没有因此修改。"
           :"请刷新核对操作状态后再决定是否重试。";
         const message=`云端后台服务暂时不可用${detail}${diagnostic}。${actionMessage}`;
         const result = JSON.stringify({ error: message });
+        if (action === "point_reward_agent") {
+          try {
+            await this.env.PYTHON_API.fetch(new Request("https://job-runner.internal/__internal/job/points-failed", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "X-App-Job-Secret": secret,
+              },
+              body: JSON.stringify({ userId, operationId }),
+            }));
+          } catch {}
+        }
         await this.env.DB.batch([
           this.env.DB.prepare(
           "UPDATE app_jobs SET state='failed',message=?,result_json=?,updated_at=? " +

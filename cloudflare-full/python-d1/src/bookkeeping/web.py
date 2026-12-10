@@ -358,6 +358,29 @@ class BookkeepingRequestHandler(BaseHTTPRequestHandler):
                     params = parse_qs(urlparse(self.path).query)
                     self._json(self.server.workspace.snapshot(user["id"], params.get("lang", ["zh-CN"])[0], params.get("asOf", [None])[0]))
                     return
+                if route == "/api/point-calendar":
+                    user = self._require_user()
+                    params = parse_qs(urlparse(self.path).query)
+                    try:
+                        account_id = int(params.get("accountId", [""])[0])
+                        year = int(params.get("year", [""])[0])
+                        month = int(params.get("month", [""])[0])
+                        month_count = int(params.get("months", ["1"])[0])
+                    except (TypeError, ValueError) as exc:
+                        raise WebError("积分日历账户或月份无效。") from exc
+                    if month_count not in {1, 2}:
+                        raise WebError("积分日历最多可同时读取两个月。")
+                    db = self._ledger(user["id"])
+                    try:
+                        with _get_user_lock(user["id"]):
+                            db.initialize()
+                            db.time_zone = self.server.workspace.config(user["id"]).get("timeZone", "Asia/Tokyo")
+                            result = db.point_calendar_months(account_id, year, month, month_count)
+                        from .web_features import serial
+                        self._json(serial(result))
+                    finally:
+                        db.close()
+                    return
                 if route == "/api/transactions":
                     user = self._require_user()
                     params = parse_qs(urlparse(self.path).query)

@@ -367,10 +367,17 @@ async def finish_flow(database, request, flow_id: str, *, env):
     }
     secret = await encrypt_text(json.dumps(cloud_credentials, separators=(",", ":")),
                                 str(env.TOKEN_ENCRYPTION_KEY), "user:" + user_id + ":github-sync")
-    await database.prepare(
-        "INSERT INTO user_secrets(user_id,secret_name,encrypted_value,updated_at) VALUES(?,?,?,?) "
-        "ON CONFLICT(user_id,secret_name) DO UPDATE SET encrypted_value=excluded.encrypted_value,updated_at=excluded.updated_at"
-    ).bind(user_id, "github-sync", secret, _stamp(_now())).run()
+    authorized_at = _stamp(_now())
+    await database.batch([
+        database.prepare(
+            "INSERT INTO user_secrets(user_id,secret_name,encrypted_value,updated_at) VALUES(?,?,?,?) "
+            "ON CONFLICT(user_id,secret_name) DO UPDATE SET encrypted_value=excluded.encrypted_value,updated_at=excluded.updated_at"
+        ).bind(user_id, "github-sync", secret, authorized_at),
+        database.prepare(
+            "UPDATE auto_sync_queue SET state='pending',operation_id=NULL,attempts=0,updated_at=? "
+            "WHERE user_id=? AND state='failed' AND updated_at<=?"
+        ).bind(authorized_at, user_id, authorized_at),
+    ])
 
     await database.prepare(
         "UPDATE github_login_flows SET state='consumed',result_json='{}' WHERE flow_id=?"

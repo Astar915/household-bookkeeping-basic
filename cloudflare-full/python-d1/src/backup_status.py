@@ -2,9 +2,15 @@
 from __future__ import annotations
 
 
-def classify_backup_failure(provider: str, error: Exception) -> tuple[str, str]:
+def classify_backup_failure(
+    provider: str,
+    error: Exception,
+    *,
+    automatic: bool = False,
+) -> tuple[str, str]:
     """Return a stable UI category and a message that never includes credentials."""
     name = "Gitee" if str(provider).lower() == "gitee" else "GitHub"
+    from d1_snapshot_store import SnapshotConflict
     from bookkeeping.github_sync import GitHubAuthError, GitHubSyncConflict, GitHubSyncError
     from bookkeeping.gitee_sync import GiteeAuthError, GiteeSyncConflict, GiteeSyncError
     from bookkeeping.storage import LedgerError
@@ -13,6 +19,15 @@ def classify_backup_failure(provider: str, error: Exception) -> tuple[str, str]:
         return (
             "reauthorize",
             f"{name} 授权已失效，请到“更多 → 设置 → 备份”重新连接 / 授权。账目仍保存在网页版云端。",
+        )
+    if isinstance(error, SnapshotConflict):
+        next_step = (
+            "系统会稍后自动重试。" if automatic
+            else "请刷新后重新上传，以确认备份状态。"
+        )
+        return (
+            "conflict",
+            f"{name} 备份期间网页账本有新变更，备份状态暂未确认；{next_step}账目仍保存在网页版云端。",
         )
     if isinstance(error, (GitHubSyncConflict, GiteeSyncConflict)):
         return (
@@ -70,6 +85,32 @@ def classify_backup_failure(provider: str, error: Exception) -> tuple[str, str]:
     return (
         "internal_error",
         f"{name} 上传遇到内部错误（{type(error).__name__}），请联系管理员。账目仍保存在网页版云端。",
+    )
+
+
+def classify_backup_job_failure(
+    action: str,
+    data: object,
+    provider: str,
+    error: Exception,
+) -> tuple[str, str]:
+    """Classify a job failure with the right next step for automatic or manual uploads."""
+    automatic = str(action) == "cloud_auto_sync"
+    if isinstance(data, dict):
+        automatic = automatic or bool(data.get("automatic"))
+    return classify_backup_failure(provider, error, automatic=automatic)
+
+
+def normalize_legacy_backup_warning(status: object, kind: object) -> tuple[str, str]:
+    """Replace the old internal-error wording for already-saved snapshot races."""
+    message = str(status or "")
+    if "SnapshotConflict" not in message:
+        return str(kind or "ok"), message
+    provider = "Gitee" if message.startswith("Gitee ") else "GitHub"
+    return (
+        "conflict",
+        f"{provider} 备份期间网页账本有新变更，备份状态暂未确认；请刷新后重新上传，以确认备份状态。"
+        "账目仍保存在网页版云端。",
     )
 
 

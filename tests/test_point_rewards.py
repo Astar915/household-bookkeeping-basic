@@ -198,12 +198,23 @@ class AutomaticPointRewardTests(unittest.TestCase):
         self.assertEqual(result["count"], 1)
         saved = Database(workspace.db_path(uid))
         try:
-            self.assertEqual(json.loads(saved.get_setting("point_reward_rules_v1")), [{
+            saved_rules = json.loads(saved.get_setting("point_reward_rules_v1"))
+            self.assertEqual(len(saved_rules), 1)
+            saved_rule = saved_rules[0]
+            self.assertRegex(saved_rule["rule_id"], r"^[a-f0-9]{24}$")
+            self.assertEqual({key: value for key, value in saved_rule.items() if key != "rule_id"}, {
                 "payment_account_id": payment_id,
                 "points_account_id": points_id,
+                "mode": "rate",
                 "rate_bps": 125,
+                "step_jpy": 0,
+                "points_per_step": 0,
+                "timing": "immediate",
+                "days_after": 0,
+                "monthly_day": 0,
+                "note": "",
                 "enabled": True,
-            }])
+            })
         finally:
             saved.close()
 

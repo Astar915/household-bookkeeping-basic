@@ -1,5 +1,14 @@
 # Changelog / 更新履歴 / 更新日志
 
+## 0.3.0 — 2026-12-10 — Web payment rules and desktop ledger parity / Web支払ルールとデスクトップ台帳の互換性 / 网页付款规则与桌面账本对齐
+
+- **English:** Bring desktop expense routing up to the current web payment-rule behavior with split, whole-bill deferral, and per-source shortage policies. Persist stable account-ID references so renames keep each source policy attached to the right account, retain explicit user choices, and fail closed when an ambiguous legacy deferral cannot be interpreted safely. Add delayed credit repayment recovery dates and restore web repayment-recovery snapshot data during desktop imports. Preserve three-language UI support.
+- **日本語：** デスクトップの支出振り分けを現行Webの支払ルールに合わせ、順番分割、請求全額の繰り越し、支払元別の不足方針に対応しました。口座名変更後も方針が正しい口座に紐づく安定ID参照を保存し、利用者が選んだ方式を保持します。曖昧な旧ルールは安全に解釈できない場合に記帳を止めます。返済後の利用枠回復日を追加し、Webバックアップから返済回復ポリシーと履歴をデスクトップへ復元します。3言語のUIに対応しています。
+- **简体中文：** 桌面消费路由对齐当前网页版付款规则，支持按顺序分摊、整笔顺延、逐来源不足策略。来源按稳定账户 ID 保存，账户改名后仍绑定原策略；保留用户明确选择的模式，含糊的旧顺延规则无法安全判断时停止入账。新增信用卡还款后额度恢复日期，并在桌面恢复网页版快照时保留还款额度恢复策略和记录。新增界面继续支持简体中文、日语和英语。
+- **Scope note:** The desktop now follows the production web payment behavior (static assets v143). Review also found and fixed a server-side point-calendar issue: earned and pending points dated before account opening are rejected, and an older invalid schedule cannot post. The complete Worker, Workflow, and gateway deployment is published; no static asset revision was needed.
+- **対象範囲:** デスクトップの支払処理を本番Webの動作（静的アセットv143）に合わせました。ポイント口座の開設日前の日付で付与済み・付与予定ポイントを登録できず、既存の不正な予定も入帳されないサーバー側の修正を追加しました。Worker、Workflow、ゲートウェイを含む全体をデプロイしました。静的アセット番号の更新は不要でした。
+- **范围说明：** 桌面端现已对齐正式网页付款逻辑（静态资源 v143）。同时修复服务端积分日历问题：开户日前的已到账及待到账积分会被拒绝，旧的无效计划也不会入账。Worker、Workflow 和网关已完成全量部署；静态资源无需升级编号。
+
 ## 0.2.3 — 2026-11-16 — Region-aware schedules and unified smart assistant / 地域別スケジュールと統合スマートアシスタント / 地区时区与统一智能助手
 
 - **English:** Add region-based date and schedule handling, including a configurable local time for credit repayment posting (default 09:00). Add one smart assistant entry that routes general chat, read-only ledger questions, bookkeeping, and food guidance to their existing specialist flows without sharing unrelated conversation context. Improve product categorization with account-local learned corrections, prior transaction retrieval, and privacy-limited web lookup for uncertain items. Hide deleted repayment plans and aggregate usage costs across the model calls made in one assistant turn. Bundle Windows time-zone data and update the first-run guide.

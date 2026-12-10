@@ -82,7 +82,10 @@ def _safe_relative_path(value: str) -> str:
 
 
 def _table_section(table: str, row: dict[str, Any], account_types: dict[int, str]) -> str:
-    if table in {"transactions", "food_purchase_items", "food_consumption_records", "fx_rates"}:
+    if table in {
+        "transactions", "food_purchase_items", "food_consumption_records", "fx_rates",
+        "point_reward_schedules", "point_reward_schedule_extras", "point_calendar_manual_schedules",
+    }:
         return "ledger"
     if table in {"categories", "category_translations", "currencies", "settings"}:
         return "settings"

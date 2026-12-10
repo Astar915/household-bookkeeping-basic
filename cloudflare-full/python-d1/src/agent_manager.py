@@ -6,7 +6,7 @@ import json
 import re
 from typing import Any
 
-from bookkeeping.natural_language import OpenAICompatibleClient
+from bookkeeping.natural_language import OpenAICompatibleClient, parse_received_points
 
 
 _ROUTE_SCHEMA = {
@@ -57,6 +57,8 @@ def route_assistant_turn(
     never a full ledger export. Ledger facts are retrieved separately only
     after the model selects the read-only query path.
     """
+    if not images and parse_received_points(text) is not None:
+        return {"route": "bookkeeping", "reply": "", "usage": None}
     language = language if language in {"zh-CN", "ja-JP", "en-US"} else "zh-CN"
     language_name = {"zh-CN": "简体中文", "ja-JP": "日本語", "en-US": "English"}[language]
     client = OpenAICompatibleClient(
@@ -90,6 +92,7 @@ def route_assistant_turn(
         "route=ledger_query：用户想了解自己已经记录的流水、余额、预算、收入支出、趋势，"
         "或要根据账本制定建议/计划。只要回答依赖用户账本数据，就选它。"
         "route=bookkeeping：用户要新增、修改、删除或核对账目、余额、账户，或要识别并记录小票/消费。"
+        "明确收到或获得积分也是记账；询问已有积分余额属于ledger_query，聊积分优惠活动才属于chat。"
         "写入时会交给现有记账 Agent，由它继续追问必要信息并按现有流程同步。"
         "route=food_health：用户想记录饮食、查询饮食历史或咨询饮食健康。"
         "route=chat：问候、闲聊、一般知识、功能介绍，或无需读取账本的其他话题。"

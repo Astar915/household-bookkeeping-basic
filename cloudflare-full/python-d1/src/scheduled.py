@@ -184,10 +184,11 @@ async def run_scheduled(env):
             # Another device saved first; this user's scheduled entries are
             # reconsidered on the next rotating tick.
             pass
-        except Exception:
+        except Exception as exc:
             # Do not abort the rest of this bounded batch because one ledger
             # has a damaged optional schedule or a transient D1 problem.
-            pass
+            owner_tag = hashlib.sha256(user_id.encode("utf-8")).hexdigest()[:12]
+            print(f"Scheduled worker task failed (owner={owner_tag}, error={type(exc).__name__}).")
         await database.prepare(
             "INSERT INTO worker_maintenance_state(state_key,state_value,updated_at) VALUES('user_cursor',?,?) "
             "ON CONFLICT(state_key) DO UPDATE SET state_value=excluded.state_value,updated_at=excluded.updated_at"

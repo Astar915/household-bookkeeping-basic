@@ -128,6 +128,37 @@ def _apply_local_database_preferences(database_path: Path, preferences: list[tup
         raise GitHubSyncError(f"无法在恢复数据中保留本机设置：{exc}") from exc
 
 
+def _missing_point_reward_preferences(current_path: Path, incoming_path: Path) -> list[tuple[str, str, str]]:
+    """Preserve point settings absent from older or scoped backups during restore."""
+    keys = ("point_reward_rules_v1", "delete_linked_point_rewards_v1")
+
+    def read(path: Path) -> dict[str, tuple[str, str, str]]:
+        if not path.is_file():
+            return {}
+        try:
+            connection = sqlite3.connect(path)
+            try:
+                tables = {str(row[0]) for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )}
+                if "settings" not in tables:
+                    return {}
+                return {
+                    str(row[0]): (str(row[0]), str(row[1]), str(row[2]))
+                    for row in connection.execute(
+                        "SELECT key,value,note FROM settings WHERE key IN (?,?)", keys
+                    )
+                }
+            finally:
+                connection.close()
+        except sqlite3.Error as exc:
+            raise GitHubSyncError("无法检查备份中的积分规则设置；当前账本保持不变。") from exc
+
+    current = read(current_path)
+    incoming = read(incoming_path)
+    return [current[key] for key in keys if key in current and key not in incoming]
+
+
 class GitHubSyncError(RuntimeError):
     """A GitHub sync or archive operation failed with a user-readable message."""
 
@@ -149,7 +180,15 @@ def _apply_backup_scope_to_database(database_path: Path, scope: dict[str, bool])
                 connection.execute(f'DELETE FROM "{table}"')
 
         if not scope["settings"]:
-            clear("settings")
+            # Reward routing is operational ledger data: newer phone/web
+            # clients need the same rules to interpret future purchases.
+            # Keep it in cloud backups even when optional preferences and
+            # custom Skills are excluded from the selected backup scope.
+            if "settings" in tables:
+                connection.execute(
+                    "DELETE FROM settings WHERE key NOT IN (?, ?)",
+                    ("point_reward_rules_v1", "delete_linked_point_rewards_v1"),
+                )
 
         if not scope["recurring_payments"]:
             clear("recurring_transaction_schedules")
@@ -160,6 +199,8 @@ def _apply_backup_scope_to_database(database_path: Path, scope: dict[str, bool])
                 "credit_repayment_periods",
                 "credit_repayment_rules",
                 "credit_repayment_schedules",
+                "credit_repayment_recovery_policies",
+                "credit_repayment_recoveries",
                 "credit_limit_recovery_points",
                 "credit_limit_snapshots",
             ):
@@ -169,6 +210,9 @@ def _apply_backup_scope_to_database(database_path: Path, scope: dict[str, bool])
             clear("fixed_assets")
 
         if not scope["bills"]:
+            clear("point_reward_schedules")
+            clear("point_reward_schedule_extras")
+            clear("point_calendar_manual_schedules")
             clear("transactions")
             clear("food_purchase_items")
             clear("food_consumption_records")
@@ -182,6 +226,7 @@ def _apply_backup_scope_to_database(database_path: Path, scope: dict[str, bool])
                     "UPDATE credit_repayment_periods SET transaction_id=NULL "
                     "WHERE transaction_id NOT IN (SELECT id FROM transactions)"
                 )
+            clear("credit_repayment_recoveries")
             clear("credit_limit_recovery_points")
             clear("fx_rates")
 
@@ -201,6 +246,9 @@ def _apply_backup_scope_to_database(database_path: Path, scope: dict[str, bool])
             needed_ids: set[int] = set()
             reference_queries = (
                 ("transactions", "SELECT account_id FROM transactions WHERE account_id IS NOT NULL UNION SELECT to_account_id FROM transactions WHERE to_account_id IS NOT NULL"),
+                ("point_reward_schedules", "SELECT payment_account_id FROM point_reward_schedules UNION SELECT points_account_id FROM point_reward_schedules"),
+                ("point_reward_schedule_extras", "SELECT payment_account_id FROM point_reward_schedule_extras UNION SELECT points_account_id FROM point_reward_schedule_extras"),
+                ("point_calendar_manual_schedules", "SELECT points_account_id FROM point_calendar_manual_schedules"),
                 ("recurring_transaction_schedules", "SELECT account_id FROM recurring_transaction_schedules"),
                 ("credit_repayment_rules", "SELECT card_account_id FROM credit_repayment_rules UNION SELECT source_account_id FROM credit_repayment_rules"),
                 ("credit_repayment_schedules", "SELECT card_account_id FROM credit_repayment_schedules UNION SELECT source_account_id FROM credit_repayment_schedules"),
@@ -245,6 +293,30 @@ def _apply_backup_scope_to_database(database_path: Path, scope: dict[str, bool])
                             f'SELECT category_id FROM "{table}" WHERE category_id IS NOT NULL'
                         )
                     )
+            if "point_reward_schedules" in tables and connection.execute(
+                "SELECT 1 FROM point_reward_schedules LIMIT 1"
+            ).fetchone():
+                needed_categories.update(
+                    int(row[0]) for row in connection.execute(
+                        "SELECT id FROM categories WHERE name='积分返还' AND kind='income'"
+                    )
+                )
+            if "point_reward_schedule_extras" in tables and connection.execute(
+                "SELECT 1 FROM point_reward_schedule_extras LIMIT 1"
+            ).fetchone():
+                needed_categories.update(
+                    int(row[0]) for row in connection.execute(
+                        "SELECT id FROM categories WHERE name='积分返还' AND kind='income'"
+                    )
+                )
+            if "point_calendar_manual_schedules" in tables and connection.execute(
+                "SELECT 1 FROM point_calendar_manual_schedules LIMIT 1"
+            ).fetchone():
+                needed_categories.update(
+                    int(row[0]) for row in connection.execute(
+                        "SELECT id FROM categories WHERE name='积分返还' AND kind='income'"
+                    )
+                )
             if needed_categories:
                 placeholders = ",".join("?" for _ in needed_categories)
                 clear("category_translations")
@@ -1459,7 +1531,9 @@ def restore_sync_bundle(
             max_bundle_error="恢复前本机备份超过 512 MB，无法安全继续恢复。",
         )
 
-        _apply_local_database_preferences(ledger_path, _local_database_preferences(database_path))
+        local_preferences = _local_database_preferences(database_path)
+        local_preferences.extend(_missing_point_reward_preferences(database_path, ledger_path))
+        _apply_local_database_preferences(ledger_path, local_preferences)
         database_path.parent.mkdir(parents=True, exist_ok=True)
         staged_database = database_path.with_name(f"{database_path.name}.{provider}-{uuid.uuid4().hex}.tmp")
         try:

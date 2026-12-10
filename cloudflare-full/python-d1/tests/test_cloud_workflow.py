@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import asyncio
 from contextlib import closing
+from datetime import datetime, timezone
 import hashlib
 import importlib.util
 from io import BytesIO
@@ -25,7 +26,7 @@ from bookkeeping.cloud_pull import PullState, automatic_pull, local_revision
 from bookkeeping.github_sync import GitHubAuthError, GitHubClient
 from bookkeeping.storage import LedgerError
 from model_jobs import (
-    ModelRequestRequired, ReplayOpener, request_envelope, save_model_response,
+    ModelRequestRequired, ReplayOpener, request_envelope, save_model_response, claim_image_model_dispatch,
     load_model_replies, encode_response_record, decode_response_record,
 )
 
@@ -96,6 +97,29 @@ class PlatformFixtureD1(FixtureD1):
         self.connection.execute("INSERT INTO cloud_users VALUES('fixture-user','fixture-login','fixture-github-id','2026-10-28')")
         self.connection.execute("INSERT INTO user_state_roots VALUES('fixture-user','0','{}','2026-10-28')")
         self.connection.commit()
+
+
+class ImageDispatchRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_worker_retry_cannot_send_an_unconfirmed_model_request_twice(self):
+        database = PlatformFixtureD1()
+        self.addCleanup(database.close)
+        env = SimpleNamespace(TOKEN_ENCRYPTION_KEY="fixture-key")
+        user_id, operation_id = "fixture-user", "image-fixture-operation"
+        database.connection.execute(
+            "INSERT INTO app_jobs(user_id,operation_id,action,fingerprint,state,message,result_json,"
+            "cancel_requested,created_at,updated_at) VALUES(?,?,?,?,'running','','{}',0,?,?)",
+            (user_id, operation_id, "agent_prepare", "fixture", "2026-11-20", "2026-11-20"),
+        )
+        envelope = {"callIndex": 0, "requestHash": "vision-request", "ledgerRevision": "0"}
+        self.assertTrue(await claim_image_model_dispatch(database, user_id, operation_id, envelope))
+        self.assertFalse(await claim_image_model_dispatch(database, user_id, operation_id, envelope))
+        with patch.dict(sys.modules, {"secret_crypto": fixture_crypto()}):
+            with self.assertRaisesRegex(RuntimeError, "未能确认模型回复"):
+                await load_model_replies(database, env, user_id, operation_id)
+            await save_model_response(database, env, user_id, operation_id, envelope, 200, b"vision result")
+            replies, revision = await load_model_replies(database, env, user_id, operation_id)
+        self.assertEqual((replies[0]["body"], revision), (b"vision result", "0"))
+        self.assertFalse(await claim_image_model_dispatch(database, user_id, operation_id, envelope))
 
 
 class CloudWorkflowTests(unittest.TestCase):
@@ -583,6 +607,94 @@ class D1RestoreIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "SELECT COUNT(*) FROM user_ledger_row_deltas"
         ).fetchone()[0], 0)
 
+    async def test_points_replay_after_another_purchase_is_corrected(self):
+        from bookkeeping.storage import Database
+        from ledger_runtime import workspace_revision
+
+        uid = "fixture-user"
+        await self.prepare_agent()
+        state = await self.LedgerWorkspace.open(self.database, uid)
+        try:
+            mobile = state.workspace(await state.load_config(self.env), {})
+            db = Database(mobile.db_path(uid))
+            try:
+                payment_id = db.account("Synthetic Wallet")["id"]
+                point_ids = [
+                    db.add_account(name=name, account_type="points", currency="JPY",
+                                   opening_balance="0", opening_date=opening_date)
+                    for name, opening_date in (("Fixture A", "2026-11-18"), ("Fixture B", "2026-10-01"))
+                ]
+                rules = [
+                    {"rule_id": key, "payment_account_id": payment_id, "points_account_id": point_id,
+                     "mode": "rate", "rate_bps": 100, "note": "Only groceries",
+                     "timing": "monthly_day", "monthly_day": day}
+                    for key, point_id, day in zip(("rate-a", "rate-b"), point_ids, (1, 15))
+                ]
+                raw = json.dumps(rules)
+                db.set_setting("point_reward_rules_v1", raw)
+                purchase_ids = [
+                    db.add_transaction(occurred_on=day, kind="expense", amount=amount,
+                                       currency="JPY", category_name="食材", description="Groceries",
+                                       account_name="Synthetic Wallet")
+                    for day, amount in (("2026-11-19", 1552), ("2026-11-10", 658))
+                ]
+            finally:
+                db.close()
+            mobile.after_write(uid)
+            await state.commit(mobile)
+        finally:
+            state.cleanup()
+
+        data = {"transactionIds": [purchase_ids[0]]}
+        with self.assertRaises(ModelRequestRequired) as request:
+            await self.execute_action(self.database, self.env, uid, "point_reward_agent", data, None)
+        envelope = request.exception.envelope
+        revision = envelope["ledgerRevision"]
+        correction = {"transactionId": purchase_ids[1], "savedRuleIds": ["rate-a", "rate-b"],
+                      "ruleRevision": hashlib.sha256(raw.encode()).hexdigest()}
+        with patch("bookkeeping.region_time.regional_today", return_value="2026-11-25"):
+            repaired = await self.execute_action(
+                self.database, self.env, uid, "point_reward_correct", correction, None,
+                request_now=datetime(2026, 11, 25, 3, tzinfo=timezone.utc),
+            )
+        self.assertEqual(int(repaired["rewardMinor"]), 12)
+        self.assertNotEqual((await workspace_revision(self.database, uid))["revision"], revision)
+        superseded = await self.execute_action(
+            self.database, self.env, uid, "point_reward_agent", {"transactionIds": [purchase_ids[1]]}, None,
+            request_now=datetime(2026, 11, 25, 2, tzinfo=timezone.utc),
+        )
+        self.assertEqual(int(superseded["processed"]), 0)
+
+        content = json.dumps({"matches": [
+            {"transaction_id": purchase_ids[0], "condition_ids": ["condition_1"]}
+        ]})
+        body = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+        with patch("bookkeeping.region_time.regional_today", return_value="2026-11-25"):
+            result = await self.execute_action(
+                self.database, self.env, uid, "point_reward_agent", data, None,
+                provider_replies=[{"requestHash": envelope["requestHash"], "status": 200, "body": body}],
+                expected_revision=revision,
+            )
+        self.assertEqual(int(result["processed"]), 1)
+        state = await self.LedgerWorkspace.open(self.database, uid)
+        try:
+            with closing(sqlite3.connect(state.root / "ledgers/fixture-user.sqlite3")) as db:
+                rows = db.execute(
+                    "SELECT purchase_transaction_id,amount_minor,due_date FROM point_reward_schedules "
+                    "UNION ALL SELECT purchase_transaction_id,amount_minor,due_date FROM point_reward_schedule_extras "
+                    "ORDER BY 1,3"
+                ).fetchall()
+                self.assertEqual(rows, [
+                    (purchase_ids[0], 15, "2026-12-01"), (purchase_ids[0], 15, "2026-12-15"),
+                    (purchase_ids[1], 6, "2026-12-01"),
+                ])
+                self.assertEqual(db.execute(
+                    "SELECT account_id,amount_minor,occurred_on FROM transactions WHERE source LIKE ?",
+                    (f"auto_point_reward:{purchase_ids[1]}:%",),
+                ).fetchall(), [(point_ids[1], 6, "2026-11-15")])
+        finally:
+            state.cleanup()
+
     async def test_agent_without_payment_account_asks_instead_of_writing(self):
         await self.prepare_agent(payment_rule=False)
         result, envelopes = await self.synthetic_agent()
@@ -618,7 +730,7 @@ class D1RestoreIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await workspace_snapshot(self.database, user["id"], env=self.env,
                                      bootstrap_user={"id": "different-user"})
 
-    async def test_workspace_revision_reads_only_index_row(self):
+    async def test_workspace_revision_reads_only_indexed_metadata(self):
         from ledger_runtime import workspace_revision
         expected=tuple(self.database.connection.execute(
             "SELECT revision,updated_at FROM user_state_roots WHERE user_id=?",("fixture-user",)
@@ -631,10 +743,11 @@ class D1RestoreIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.database,"prepare",side_effect=capture):
             value=await workspace_revision(self.database,"fixture-user")
         self.assertEqual((value["revision"],value["updatedAt"]),expected)
-        self.assertEqual(value["configRevision"],expected[0])
+        self.assertTrue(value["configRevision"].startswith(expected[0] + ":"))
         self.assertTrue(value["serverTime"].endswith("+00:00"))
         self.assertEqual(len(queries),1)
-        self.assertIn("SELECT revision,updated_at FROM user_state_roots WHERE user_id=?",queries[0])
+        self.assertIn("FROM user_state_roots AS r WHERE r.user_id=?",queries[0])
+        self.assertNotIn("encrypted_value",queries[0])
 
     async def test_region_setting_change_advances_lightweight_revision(self):
         from ledger_runtime import workspace_revision
@@ -652,7 +765,111 @@ class D1RestoreIntegrationTests(unittest.IsolatedAsyncioTestCase):
             state.cleanup()
         after = await workspace_revision(self.database, "fixture-user")
         self.assertNotEqual(after["revision"], before["revision"])
-        self.assertEqual(after["configRevision"], after["revision"])
+        self.assertNotEqual(after["configRevision"], before["configRevision"])
+
+    async def test_new_github_authorization_invalidates_cached_warning(self):
+        from ledger_runtime import load_mobile_config, workspace_revision
+        user_id = "fixture-user"
+        config = await load_mobile_config(self.database, self.env, user_id)
+        config.update(autoStatusKind="reauthorize", autoStatus="GitHub 授权已失效，请重新连接。")
+        ciphertext = await fixture_crypto().encrypt_text(
+            json.dumps(config), self.env.TOKEN_ENCRYPTION_KEY, f"user:{user_id}:mobile-config",
+        )
+        await self.database.prepare(
+            "UPDATE user_secrets SET encrypted_value=?,updated_at=? WHERE user_id=? AND secret_name='mobile-config'"
+        ).bind(ciphertext, "2026-11-20T00:00:00+00:00", user_id).run()
+        await self.database.prepare(
+            "UPDATE user_secrets SET updated_at=? WHERE user_id=? AND secret_name='github-sync'"
+        ).bind("2026-11-19T00:00:00+00:00", user_id).run()
+        before = await workspace_revision(self.database, user_id)
+        self.assertEqual((await load_mobile_config(self.database, self.env, user_id))["autoStatusKind"], "reauthorize")
+        await self.database.prepare(
+            "UPDATE user_secrets SET updated_at=? WHERE user_id=? AND secret_name='github-sync'"
+        ).bind("2026-11-20T00:01:00+00:00", user_id).run()
+        after = await workspace_revision(self.database, user_id)
+        self.assertEqual(before["revision"], after["revision"])
+        self.assertNotEqual(before["configRevision"], after["configRevision"])
+        self.assertEqual((await load_mobile_config(self.database, self.env, user_id))["autoStatusKind"], "ok")
+
+    async def test_verified_unchanged_manual_upload_clears_old_warning(self):
+        from bookkeeping.backup_scope import normalize_backup_scope
+        from d1_snapshot_store import D1SnapshotStore
+        from ledger_runtime import _complete_unchanged_cloud_upload, load_mobile_config, workspace_revision
+        user_id = "fixture-user"
+        _revision, content_revision = await D1SnapshotStore(self.database).read_backup_content_revision(user_id)
+        config = await load_mobile_config(self.database, self.env, user_id)
+        scope = json.dumps(normalize_backup_scope(config.get("scope")), ensure_ascii=False,
+                           sort_keys=True, separators=(",", ":"))
+        config["cloud"]["github"].update(lastSha="manifest-sha", snapshotCheckpoint={
+            "repository": "fixture/private-repo", "backupRevision": content_revision,
+            "scopeHash": hashlib.sha256(scope.encode()).hexdigest(), "manifestSha": "manifest-sha",
+        })
+        config.update(autoStatusKind="conflict", autoStatus="GitHub 备份期间网页账本有新变更。")
+        ciphertext = await fixture_crypto().encrypt_text(
+            json.dumps(config), self.env.TOKEN_ENCRYPTION_KEY, f"user:{user_id}:mobile-config",
+        )
+        await self.database.prepare(
+            "UPDATE user_secrets SET encrypted_value=?,updated_at=? WHERE user_id=? AND secret_name='mobile-config'"
+        ).bind(ciphertext, "2026-11-20T00:00:00+00:00", user_id).run()
+        before = await workspace_revision(self.database, user_id)
+        await self.database.prepare(
+            "INSERT INTO app_jobs(user_id,operation_id,action,fingerprint,state,message,result_json,"
+            "cancel_requested,created_at,updated_at) VALUES(?,?,?,'test','running','','{}',0,?,?)"
+        ).bind(user_id, "backup-fixture", "cloud_upload", before["updatedAt"], before["updatedAt"]).run()
+        with patch.object(GitHubClient, "read_snapshot_manifest", return_value=({}, "manifest-sha", "", False)):
+            result = await _complete_unchanged_cloud_upload(
+                self.database, self.env, user_id, "cloud_upload",
+                {"provider": "github", "confirmed": True}, "backup-fixture",
+            )
+        self.assertTrue(result["unchanged"])
+        self.assertEqual((await load_mobile_config(self.database, self.env, user_id))["autoStatusKind"], "ok")
+        after = await workspace_revision(self.database, user_id)
+        self.assertEqual(before["revision"], after["revision"])
+        self.assertNotEqual(before["configRevision"], after["configRevision"])
+
+    async def test_online_agent_receipt_is_committed_before_the_job_reports_success(self):
+        from bookkeeping.storage import Database
+        from ledger_row_deltas import capture_changes, install_change_tracking, write_pending_changes
+        from ledger_runtime import WorkerMobileWorkspace, workspace_snapshot
+
+        user_id = "fixture-user"
+        operation_id = "fixture-online-receipts"
+        await self.database.prepare(
+            "INSERT INTO app_jobs(user_id,operation_id,action,fingerprint,state,message,result_json,"
+            "created_at,updated_at,cancel_requested) VALUES(?,?,?,'fixture','running','','{}',?,?,0)"
+        ).bind(user_id, operation_id, "agent_prepare", "2026-11-24", "2026-11-24").run()
+
+        def fake_receipt_agent(mobile, uid, data, **kwargs):
+            path = Path(mobile.db_path(uid))
+            db = Database(path)
+            try:
+                install_change_tracking(db.connection)
+                db.add_account(name="Receipt Wallet", account_type="wallet", currency="JPY",
+                               opening_balance="10000", opening_date="2026-10-01")
+                ids = [
+                    db.add_transaction(occurred_on=day, kind="expense", amount=str(amount),
+                                       currency="JPY", description="Synthetic receipt",
+                                       account_name="Receipt Wallet", category_name="其他")
+                    for day, amount in [("2026-11-18", 1552), ("2026-11-24", 833), ("2026-11-20", 1442)]
+                ]
+                write_pending_changes(path, capture_changes(db.connection))
+                return {"answer": "Synthetic receipts recorded", "transactionIds": ids, "agent": "bookkeeping"}
+            finally:
+                db.close()
+
+        with patch.object(WorkerMobileWorkspace, "_agent", fake_receipt_agent):
+            result = await self.execute_action(self.database, self.env, user_id, "agent_prepare",
+                                               {"commitToCloud": True}, operation_id)
+        self.assertTrue(result["cloudCommitted"])
+        self.assertNotIn("prepared", result)
+        job = await self.database.prepare(
+            "SELECT state FROM app_jobs WHERE user_id=? AND operation_id=?"
+        ).bind(user_id, operation_id).first()
+        self.assertEqual(job["state"], "done")
+        snapshot = await workspace_snapshot(self.database, user_id, env=self.env)
+        expenses = {int(row["id"]): int(row["amount_minor"]) for row in snapshot["transactions"]
+                    if row["kind"] == "expense"}
+        self.assertEqual(expenses, dict(zip(map(int, result["transactionIds"]), [1552, 833, 1442])))
 
     async def test_import_rebases_schema_before_the_first_post_write_read(self):
         from ledger_runtime import import_ledger, bootstrap
@@ -686,7 +903,9 @@ class WorkerFetchBoundaryTests(unittest.IsolatedAsyncioTestCase):
         ledger.execute_action = ledger.load_mobile_config = None
         spec = importlib.util.spec_from_file_location("fixture_app_workflow", Path(__file__).resolve().parents[1] / "src/app_workflow.py")
         module = importlib.util.module_from_spec(spec)
-        with patch.dict(sys.modules, {"workers": workers, "ledger_runtime": ledger}):
+        with patch.dict(sys.modules, {
+            "workers": workers, "ledger_runtime": ledger, "secret_crypto": fixture_crypto(),
+        }):
             spec.loader.exec_module(module)
         result = await module._provider_fetch({"url": "https://api.github.com/fixture", "method": "GET", "headers": {}, "body": b""})
         self.assertEqual(result, (304, b"", {"etag": '"fixture"'}))

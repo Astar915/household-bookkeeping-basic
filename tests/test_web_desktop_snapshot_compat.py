@@ -40,6 +40,10 @@ class WebDesktopSnapshotCompatibilityTests(unittest.TestCase):
                 name="Web Card", account_type="credit", currency="JPY",
                 opening_balance=0, opening_date="2026-01-01",
             )
+            source_id = web_db.add_account(
+                name="Web Bank", account_type="bank", currency="JPY",
+                opening_balance=100000, opening_date="2026-01-01",
+            )
             points_id = web_db.add_account(
                 name="Web Points", account_type="points", currency="JPY",
                 opening_balance=0, opening_date="2026-01-01",
@@ -58,6 +62,26 @@ class WebDesktopSnapshotCompatibilityTests(unittest.TestCase):
                 account_name="Web Card", category_name="餐饮", description="Web purchase",
             )
             self.assertEqual(web_db.account_balance_minor(points_id), 15)
+            repayment_id = web_db.add_transaction(
+                occurred_on="2026-11-20", kind="transfer", amount="2000", currency="JPY",
+                account_name="Web Bank", to_account_name="Web Card",
+                description="Web card repayment", credit_recovery_date="2026-12-15",
+            )
+            now = "2026-11-20 00:00:00.000000"
+            with web_db.connection:
+                cursor = web_db.connection.execute(
+                    """INSERT INTO credit_repayment_rules
+                       (card_account_id,source_account_id,currency,due_day,next_due_date,due_time,
+                        enabled,last_status,created_at,updated_at)
+                       VALUES (?,?, 'JPY',27,'2026-12-27','09:00',1,'等待本期金额',?,?)""",
+                    (payment_id, source_id, now, now),
+                )
+                rule_id = int(cursor.lastrowid)
+                web_db.connection.execute(
+                    """INSERT INTO credit_repayment_recovery_policies
+                       (rule_id,recovery_mode,recovery_day) VALUES (?, 'next_month_day', 15)""",
+                    (rule_id,),
+                )
             web_db.close()
 
             plan = worker_snapshots.build_snapshot(
@@ -84,6 +108,19 @@ class WebDesktopSnapshotCompatibilityTests(unittest.TestCase):
                 desktop_db.initialize()
                 self.assertEqual(desktop_db.get_time_zone(), "America/Los_Angeles")
                 self.assertEqual(desktop_db.get_billing_cycle_start_day(), 15)
+                recovery_date = desktop_db.connection.execute(
+                    "SELECT recovery_date FROM credit_repayment_recoveries WHERE transaction_id=?",
+                    (repayment_id,),
+                ).fetchone()
+                self.assertEqual(recovery_date["recovery_date"], "2026-12-15")
+                recovery_policy = desktop_db.connection.execute(
+                    """SELECT p.recovery_mode,p.recovery_day
+                       FROM credit_repayment_recovery_policies p
+                       JOIN credit_repayment_rules r ON r.id=p.rule_id
+                       WHERE r.card_account_id=?""",
+                    (payment_id,),
+                ).fetchone()
+                self.assertEqual(tuple(recovery_policy), ("next_month_day", 15))
                 self.assertEqual(json.loads(desktop_db.get_setting("point_reward_rules_v1"))[0]["rate_bps"], 100)
                 reward = desktop_db.connection.execute(
                     "SELECT amount_minor FROM transactions WHERE source LIKE ?",

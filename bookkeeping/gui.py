@@ -1753,9 +1753,11 @@ class BookkeepingWindow:
                 self.loaded_food_health_skill = self.food_health_skill_store.load()
                 self._update_skill_summary()
                 backup = str(result.get('backup') or '')
-                message = translate("云端账本下载并恢复完成。恢复前备份：{path}", self.language).format(
-                    path=backup
-                )
+                provider_name = "GitHub" if restored_provider == "github" else "Gitee"
+                message = translate(
+                    "已从{provider}下载账本（备份时间：{created}）。恢复前备份：{path}",
+                    self.language,
+                ).format(provider=provider_name, created=result.get("created_at", "—"), path=backup)
                 self.status.configure(text=message)
             elif error:
                 for provider in self._startup_cloud_providers:
@@ -1765,10 +1767,24 @@ class BookkeepingWindow:
                 )
                 self.status.configure(text=message)
             elif result.get('status') == 'current':
+                selected_provider = result.get("provider")
                 for provider in self._startup_cloud_providers:
-                    self._set_cloud_sync_indicator(provider, "success")
-                message = translate("云端账本已是最新，本机账本没有变化。", self.language)
+                    self._set_cloud_sync_indicator(
+                        provider, "success" if provider == selected_provider else "connected"
+                    )
+                provider_name = "GitHub" if selected_provider == "github" else "Gitee"
+                message = translate(
+                    "{provider}备份与本机账本一致（备份时间：{created}）。",
+                    self.language,
+                ).format(provider=provider_name, created=result.get("created_at", "—"))
                 self.status.configure(text=message)
+            elif result.get('status') == 'unverified':
+                for provider in self._startup_cloud_providers:
+                    self._set_cloud_sync_indicator(provider, "connected")
+                self.status.configure(text=translate(
+                    "已连接云端，但缺少本机同步记录，无法确认账本一致；请手动从云端恢复。",
+                    self.language,
+                ))
             elif result.get('status') == 'unconnected':
                 for provider in self._startup_cloud_providers:
                     self._set_cloud_sync_indicator(provider, "connected")
@@ -2021,7 +2037,13 @@ class BookkeepingWindow:
         elif "error" in states:
             message, foreground = "● 云端同步失败", color("#d92d20")
         elif "success" in states:
-            message, foreground = "● 云端已同步", color("#039855")
+            verified = [name for name, value in zip(self._cloud_sync_states, states) if value == "success"]
+            if len(verified) == 1:
+                label = "GitHub" if verified[0] == "github" else "Gitee"
+                message = f"● {label}备份已核对"
+            else:
+                message = "● 云端备份已核对"
+            foreground = color("#039855")
         elif "connected" in states:
             message, foreground = "● 云端已连接", color("#039855")
         else:
@@ -5349,7 +5371,12 @@ class BookkeepingWindow:
                 repayment_values = (
                     row["occurred_on"], row["source_name"], row["card_name"],
                     minor_to_text(row["amount_minor"], row["minor_digits"], row["currency"]),
-                    row["description"],
+                    (
+                        f"{row['description']} · {translate('额度恢复日', self.language)} "
+                        f"{row['recovery_date']}"
+                        if row.get("recovery_date") and row["recovery_date"] != row["occurred_on"]
+                        else row["description"]
+                    ),
                 )
                 if numbers_hidden.get():
                     repayment_values = tuple(
@@ -5766,8 +5793,8 @@ class BookkeepingWindow:
         def open_repayment_schedule_dialog() -> None:
             add_dialog = tk.Toplevel(dialog)
             add_dialog.title("每月应还计划")
-            add_dialog.geometry("650x590")
-            add_dialog.minsize(590, 540)
+            add_dialog.geometry("650x700")
+            add_dialog.minsize(590, 660)
             add_dialog.transient(dialog)
             add_dialog.grab_set()
             form = ttk.Frame(add_dialog, style="App.TFrame", padding=12)
@@ -5792,10 +5819,13 @@ class BookkeepingWindow:
                 ).fetchall()
                 schedule_rows = database.connection.execute(
                     "SELECT r.*,card.name AS card_name,source.name AS source_name, "
+                    "COALESCE(policy.recovery_mode,'same_day') AS recovery_mode, "
+                    "COALESCE(policy.recovery_day,1) AS recovery_day, "
                     "CASE WHEN p.status='pending' THEN p.amount_minor END AS amount_minor "
                     "FROM credit_repayment_rules r JOIN accounts card ON card.id=r.card_account_id "
                     "JOIN accounts source ON source.id=r.source_account_id "
-                    "LEFT JOIN credit_repayment_periods p ON p.rule_id=r.id AND p.due_date=r.next_due_date"
+                    "LEFT JOIN credit_repayment_periods p ON p.rule_id=r.id AND p.due_date=r.next_due_date "
+                    "LEFT JOIN credit_repayment_recovery_policies policy ON policy.rule_id=r.id"
                 ).fetchall()
             finally:
                 database.close()
@@ -5806,6 +5836,13 @@ class BookkeepingWindow:
             source_var = tk.StringVar()
             amount_var = tk.StringVar()
             due_time_var = tk.StringVar(value="09:00")
+            recovery_mode_options = {
+                translate("还款日当天", self.language): "same_day",
+                translate("次月指定日", self.language): "next_month_day",
+            }
+            recovery_mode_labels = {value: label for label, value in recovery_mode_options.items()}
+            recovery_mode_var = tk.StringVar(value=recovery_mode_labels["same_day"])
+            recovery_day_var = tk.StringVar(value="1")
             amount_month_var = tk.StringVar()
             delete_button: ttk.Button | None = None
             due_var = tk.StringVar(value=next_month_due_date(self._today_local()))
@@ -5818,6 +5855,11 @@ class BookkeepingWindow:
                 ("本期应还金额（每月重新填写）", ttk.Entry(form, textvariable=amount_var)),
                 ("下次还款日（以后每月同日）", ttk.Entry(form, textvariable=due_var)),
                 ("自动记账时间（所在地区当地时间）", ttk.Entry(form, textvariable=due_time_var)),
+                (translate("额度恢复方式", self.language), ttk.Combobox(
+                    form, textvariable=recovery_mode_var,
+                    values=tuple(recovery_mode_options), state="readonly",
+                )),
+                (translate("额度恢复日（次月1至31日）", self.language), ttk.Entry(form, textvariable=recovery_day_var)),
             )
             for index, (label, widget) in enumerate(fields, start=2):
                 ttk.Label(form, text=label, style="Hint.TLabel").grid(
@@ -5825,9 +5867,22 @@ class BookkeepingWindow:
                 )
                 widget.grid(row=index, column=1, sticky="ew", pady=6)
             unit_var = tk.StringVar(value="请先选择信用卡与扣款账户")
+            ttk.Label(
+                form, text=translate("可用额度只会在该日期后增加；还款本身仍按实际日期记入账本。", self.language),
+                style="Hint.TLabel", wraplength=420,
+            ).grid(row=10, column=0, columnspan=2, sticky="w", pady=(2, 4))
             ttk.Label(form, textvariable=unit_var, style="Hint.TLabel").grid(
-                row=7, column=1, sticky="w", pady=(2, 4)
+                row=9, column=0, columnspan=2, sticky="w", pady=(2, 4)
             )
+
+            recovery_day_box = fields[-1][1]
+
+            def update_recovery_day_state(*_args: Any) -> None:
+                mode = recovery_mode_options.get(recovery_mode_var.get(), "same_day")
+                recovery_day_box.configure(state="normal" if mode == "next_month_day" else "disabled")
+
+            recovery_mode_var.trace_add("write", update_recovery_day_state)
+            update_recovery_day_state()
 
             def update_schedule_fields(*_args: Any) -> None:
                 nonlocal updating_schedule_fields
@@ -5840,6 +5895,11 @@ class BookkeepingWindow:
                 if schedule and bool(schedule.get("enabled")):
                     source_var.set(schedule["source_name"] if schedule["source_name"] in compatible else "")
                     due_time_var.set(str(schedule.get("due_time") or "09:00"))
+                    recovery_mode_var.set(
+                        recovery_mode_labels.get(str(schedule.get("recovery_mode") or "same_day"),
+                                                 recovery_mode_labels["same_day"])
+                    )
+                    recovery_day_var.set(str(schedule.get("recovery_day") or 1))
                     if schedule["amount_minor"] is not None:
                         amount_text = minor_to_text(schedule["amount_minor"], 2 if code in {"CNY", "USD"} else 0, code)
                         amount_var.set(amount_text.removesuffix(f" {code}").replace(",", ""))
@@ -5855,6 +5915,8 @@ class BookkeepingWindow:
                     source_var.set("")
                     amount_var.set("")
                     due_time_var.set("09:00")
+                    recovery_mode_var.set(recovery_mode_labels["same_day"])
+                    recovery_day_var.set("1")
                     due_var.set(next_month_due_date(self._today_local()))
                 unit_var.set(
                     f"金额单位：{code}。本期金额只用于当前显示的下次还款日，不会复制到下个月。"
@@ -5889,6 +5951,13 @@ class BookkeepingWindow:
                 if not card_var.get() or not source_var.get():
                     messagebox.showwarning("账户不完整", "请选择信用卡与扣款账户。", parent=add_dialog)
                     return
+                try:
+                    recovery_day = int(recovery_day_var.get().strip() or "1")
+                except ValueError:
+                    messagebox.showwarning(
+                        "恢复日期无效", "请填写次月1至31日的数字。", parent=add_dialog
+                    )
+                    return
                 database = Database(self.database_path)
                 try:
                     database.initialize()
@@ -5899,6 +5968,8 @@ class BookkeepingWindow:
                         first_due_date=due_var.get().strip(),
                         due_time=due_time_var.get().strip(),
                         amount=amount_var.get().strip() or None,
+                        recovery_mode=recovery_mode_options.get(recovery_mode_var.get(), "same_day"),
+                        recovery_day=recovery_day,
                         today_value=self._today_local(),
                     )
                 except LedgerError as exc:
@@ -5942,7 +6013,7 @@ class BookkeepingWindow:
                 self._queue_github_auto_sync()
 
             actions = ttk.Frame(form, style="App.TFrame")
-            actions.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(18, 0))
+            actions.grid(row=11, column=0, columnspan=2, sticky="ew", pady=(18, 0))
             ttk.Button(actions, text="取消", command=add_dialog.destroy).pack(side="right", padx=(8, 0))
             if schedules_by_card:
                 delete_button = ttk.Button(actions, text="删除计划", command=delete_schedule)
@@ -5961,8 +6032,8 @@ class BookkeepingWindow:
         def open_repayment_dialog() -> None:
             add_dialog = tk.Toplevel(dialog)
             add_dialog.title("记录信用卡还款")
-            add_dialog.geometry("600x470")
-            add_dialog.minsize(540, 440)
+            add_dialog.geometry("600x560")
+            add_dialog.minsize(540, 530)
             add_dialog.transient(dialog)
             add_dialog.grab_set()
             form = ttk.Frame(add_dialog, style="App.TFrame", padding=12)
@@ -5993,6 +6064,7 @@ class BookkeepingWindow:
             card_var = tk.StringVar()
             source_var = tk.StringVar()
             date_var = tk.StringVar(value=self._today_local())
+            recovery_date_var = tk.StringVar()
             amount_var = tk.StringVar()
             description_var = tk.StringVar(value="信用卡还款")
             card_box = ttk.Combobox(
@@ -6004,6 +6076,7 @@ class BookkeepingWindow:
                 ("转出账户", source_box),
                 ("还款日期", ttk.Entry(form, textvariable=date_var)),
                 ("还款金额", ttk.Entry(form, textvariable=amount_var)),
+                (translate("额度恢复日期（默认还款日）", self.language), ttk.Entry(form, textvariable=recovery_date_var)),
                 ("备注", ttk.Entry(form, textvariable=description_var)),
             )
             widgets: dict[str, Any] = {}
@@ -6014,8 +6087,12 @@ class BookkeepingWindow:
                 widget.grid(row=index, column=1, sticky="ew", pady=5)
                 widgets[label] = widget
             unit_var = tk.StringVar(value="请先选择信用卡与转出账户")
+            ttk.Label(
+                form, text=translate("可用额度只会在该日期后增加；还款本身仍按实际日期记入账本。", self.language),
+                style="Hint.TLabel", wraplength=440,
+            ).grid(row=9, column=0, columnspan=2, sticky="w", pady=(0, 4))
             ttk.Label(form, textvariable=unit_var, style="Hint.TLabel").grid(
-                row=7, column=1, sticky="w", pady=(0, 4)
+                row=8, column=1, sticky="e", pady=(0, 4)
             )
 
             def update_repayment_sources(*_args: Any) -> None:
@@ -6044,6 +6121,7 @@ class BookkeepingWindow:
                         amount=amount_var.get().strip(),
                         occurred_on=date_var.get().strip(),
                         description=description_var.get().strip(),
+                        recovery_date=recovery_date_var.get().strip() or None,
                     )
                 except LedgerError as exc:
                     messagebox.showerror("无法记录还款", str(exc), parent=add_dialog)
@@ -6059,7 +6137,7 @@ class BookkeepingWindow:
                 self._queue_github_auto_sync()
 
             actions = ttk.Frame(form, style="App.TFrame")
-            actions.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(16, 0))
+            actions.grid(row=10, column=0, columnspan=2, sticky="ew", pady=(16, 0))
             ttk.Button(actions, text="取消", command=add_dialog.destroy).pack(side="right", padx=(8, 0))
             ttk.Button(actions, text="保存还款", style="Send.TButton", command=save_repayment).pack(side="right")
             if card_currency:
@@ -8092,12 +8170,15 @@ class BookkeepingWindow:
                 text=translate("取消", self.language),
                 command=lambda: (auth_cancelled.set(), auth_dialog.destroy()),
             ).pack(side="right")
-            auth_dialog.update_idletasks()
-            auth_width = max(440, auth_dialog.winfo_reqwidth())
-            auth_height = max(190, auth_dialog.winfo_reqheight())
-            auth_x = max(0, (auth_dialog.winfo_screenwidth() - auth_width) // 2)
-            auth_y = max(0, (auth_dialog.winfo_screenheight() - auth_height) // 2)
-            auth_dialog.geometry(f"{auth_width}x{auth_height}+{auth_x}+{auth_y}")
+            def fit_auth_dialog() -> None:
+                auth_dialog.update_idletasks()
+                auth_width = max(480, auth_dialog.winfo_reqwidth())
+                auth_height = max(270, auth_dialog.winfo_reqheight())
+                auth_x = max(0, (auth_dialog.winfo_screenwidth() - auth_width) // 2)
+                auth_y = max(0, (auth_dialog.winfo_screenheight() - auth_height) // 2)
+                auth_dialog.geometry(f"{auth_width}x{auth_height}+{auth_x}+{auth_y}")
+
+            fit_auth_dialog()
             auth_dialog.grab_set()
 
             def auth_done(
@@ -8183,6 +8264,7 @@ class BookkeepingWindow:
                         auth_code.configure(text=str(device["user_code"]))
                         copy_code_button.configure(state="normal")
                         open_auth_button.configure(state="normal")
+                        fit_auth_dialog()
 
                     self.post_to_ui(show_device_code)
                     credentials = poll_device_token(
@@ -9704,7 +9786,7 @@ class BookkeepingWindow:
         database = Database(self.database_path)
         try:
             account_rows = [dict(row) for row in database.connection.execute(
-                "SELECT name,account_type,currency FROM accounts ORDER BY name"
+                "SELECT id,name,account_type,currency FROM accounts ORDER BY name"
             ).fetchall()]
         finally:
             database.close()
@@ -9714,6 +9796,7 @@ class BookkeepingWindow:
         ]
         selectable_names = [str(row["name"]) for row in selectable_rows]
         account_by_name = {str(row["name"]): row for row in account_rows}
+        account_by_id = {str(int(row["id"])): row for row in account_rows}
         route_names = [str(row["name"]) for row in account_rows]
 
         def resolve_saved_account(label: str) -> str | None:
@@ -9734,9 +9817,27 @@ class BookkeepingWindow:
             }
             return next(iter(matches)) if len(matches) == 1 else None
 
-        def legacy_profile_values(profile: dict[str, Any]) -> tuple[str, list[str]]:
+        def legacy_profile_values(profile: dict[str, Any]) -> tuple[str, list[str], dict[str, str]]:
             order = profile.get("account_order")
-            if isinstance(order, (list, tuple)) and order:
+            sources = profile.get("account_order_sources")
+            policies: dict[str, str] = {}
+            if isinstance(sources, (list, tuple)):
+                for source in sources:
+                    if not isinstance(source, dict):
+                        continue
+                    account_id = str(source.get("account_id") or "")
+                    strategy = source.get("insufficient_strategy")
+                    if account_id and strategy in {"partial", "skip"}:
+                        policies[account_id] = strategy
+            if isinstance(sources, (list, tuple)) and sources:
+                resolved_order = []
+                for index, source in enumerate(sources):
+                    if not isinstance(source, dict):
+                        continue
+                    account_row = account_by_id.get(str(source.get("account_id") or ""))
+                    fallback = order[index] if isinstance(order, (list, tuple)) and index < len(order) else source.get("account_name", "")
+                    resolved_order.append(str(account_row["name"]) if account_row else str(fallback).strip())
+            elif isinstance(order, (list, tuple)) and order:
                 resolved_order = [str(name).strip() for name in order if isinstance(name, str) and name.strip()]
             else:
                 terms = _payment_priority_terms(str(profile.get("purpose", ""))) or []
@@ -9746,6 +9847,19 @@ class BookkeepingWindow:
                 ]
             resolved_order = list(dict.fromkeys(resolved_order))
             method = resolve_saved_account(str(profile.get("payment_method", "")))
+            if isinstance(sources, (list, tuple)):
+                saved_method = str(profile.get("payment_method", "")).strip()
+                for index, source in enumerate(sources):
+                    if not isinstance(source, dict):
+                        continue
+                    old_name = str(source.get("account_name") or (
+                        order[index] if isinstance(order, (list, tuple)) and index < len(order) else ""
+                    ))
+                    if saved_method == old_name:
+                        current = account_by_id.get(str(source.get("account_id") or ""))
+                        if current:
+                            method = str(current["name"])
+                            break
             if method not in selectable_names:
                 # For platform chains, the wallet is usually the ordinary
                 # account represented by the service name; coupons/points are
@@ -9762,7 +9876,7 @@ class BookkeepingWindow:
                 resolved_order = [method]
             elif method and method not in resolved_order:
                 resolved_order.append(method)
-            return method or "", resolved_order
+            return method or "", resolved_order, policies
 
         if container is None:
             dialog = tk.Toplevel(self.root)
@@ -9795,7 +9909,7 @@ class BookkeepingWindow:
         ttk.Label(
             panel,
             text=translate(
-                "每行是一条场景规则。支付账户从已登记的银行、钱包、预付卡、交通卡或信用卡中选择；积分账户不能作为普通支付账户。点击“扣款顺序”可按实际优先级添加钱包、券、积分和信用卡，积分只在这里作为明确配置的扣款来源。保存后规则会随记账请求提供给 Agent；唯一命中场景时，程序严格按这里的账户顺序和同币种余额/额度分摊，不从用途文字猜顺序，也不跨币种换算。旧规则中无法对应到账户的顺序项会标为“账户未登记”，保存前需添加对应账户或移除该项。",
+                "每行是一条场景规则。支付账户从已登记的银行、钱包、预付卡、交通卡或信用卡中选择；积分账户不能作为普通支付账户。点击“扣款顺序”可按优先级添加钱包、券、积分和信用卡，积分只在这里作为明确配置的扣款来源。按顺序分摊会尽量使用各来源余额；整笔顺延只选择可单独支付整笔的来源；逐来源设置可为每个账户选择部分支付，或在不足以付清剩余款时跳过。所有模式都必须覆盖全额才会记账，不会留下部分流水。账户改名后顺序和策略按稳定账户引用保留；规则不会从用途文字猜测扣款顺序，也不会跨币种换算。旧规则中无法对应到账户的顺序项会标为“账户未登记”，保存前需添加对应账户或移除该项。",
                 self.language,
             ),
             style="Hint.TLabel",
@@ -9808,11 +9922,25 @@ class BookkeepingWindow:
         rows_frame.columnconfigure(0, weight=2)
         rows_frame.columnconfigure(1, weight=1)
         rows_frame.columnconfigure(2, weight=4)
+        rows_frame.columnconfigure(3, weight=1)
         ttk.Label(rows_frame, text=translate("支付账户", self.language), style="Hint.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 8))
         ttk.Label(rows_frame, text="适用币种", style="Hint.TLabel").grid(row=0, column=1, sticky="w", padx=(0, 8))
         ttk.Label(rows_frame, text="用途提示", style="Hint.TLabel").grid(row=0, column=2, sticky="w", padx=(0, 8))
-        ttk.Label(rows_frame, text=translate("扣款顺序", self.language), style="Hint.TLabel").grid(row=0, column=3, sticky="w", padx=(0, 8))
-        ttk.Label(rows_frame, text="", style="Hint.TLabel").grid(row=0, column=4)
+        ttk.Label(rows_frame, text=translate("付款分摊方式", self.language), style="Hint.TLabel").grid(row=0, column=3, sticky="w", padx=(0, 8))
+        ttk.Label(rows_frame, text=translate("扣款顺序", self.language), style="Hint.TLabel").grid(row=0, column=4, sticky="w", padx=(0, 8))
+        ttk.Label(rows_frame, text="", style="Hint.TLabel").grid(row=0, column=5)
+
+        allocation_labels = {
+            "split": translate("按顺序分摊", self.language),
+            "whole": translate("整笔顺延", self.language),
+            "per_source": translate("逐来源设置", self.language),
+        }
+        allocation_values = {label: key for key, label in allocation_labels.items()}
+        strategy_labels = {
+            "partial": translate("可付一部分", self.language),
+            "skip": translate("不足时跳过", self.language),
+        }
+        strategy_values = {label: key for key, label in strategy_labels.items()}
 
         rows: list[dict[str, Any]] = []
         next_row_id = 1
@@ -9843,19 +9971,26 @@ class BookkeepingWindow:
             purpose: str = "",
             currency: str = "",
             account_order: list[str] | None = None,
+            allocation_mode: str = "split",
+            source_policies: dict[str, str] | None = None,
+            allocation_mode_explicit: bool | None = None,
         ) -> None:
             nonlocal next_row_id
             row_id = next_row_id
             next_row_id += 1
             row_number = len(rows) + 1
             row_frame = ttk.Frame(rows_frame, style="App.TFrame")
-            row_frame.grid(row=row_number, column=0, columnspan=5, sticky="ew", pady=4)
+            row_frame.grid(row=row_number, column=0, columnspan=6, sticky="ew", pady=4)
             row_frame.columnconfigure(0, weight=2)
             row_frame.columnconfigure(1, weight=1)
             row_frame.columnconfigure(2, weight=4)
             method_var = tk.StringVar(value=payment_method)
             currency_var = tk.StringVar(value=currency if currency in {"JPY", "CNY", "USD"} else "不限")
             purpose_var = tk.StringVar(value=purpose)
+            mode_key = allocation_mode if allocation_mode in allocation_labels else "split"
+            mode_var = tk.StringVar(value=allocation_labels[mode_key])
+            mode_explicit = [True if allocation_mode_explicit is None else allocation_mode_explicit]
+            source_policy_by_id = dict(source_policies or {})
             order_var: list[str] = []
             method_box = ttk.Combobox(
                 row_frame,
@@ -9872,11 +10007,19 @@ class BookkeepingWindow:
                 state="readonly",
             ).grid(row=0, column=1, sticky="ew", padx=(0, 8))
             ttk.Entry(row_frame, textvariable=purpose_var).grid(row=0, column=2, sticky="ew", padx=(0, 8))
+            mode_box = ttk.Combobox(
+                row_frame,
+                textvariable=mode_var,
+                values=tuple(allocation_labels.values()),
+                state="readonly",
+                width=14,
+            )
+            mode_box.grid(row=0, column=3, sticky="ew", padx=(0, 8))
             order_button = ttk.Button(row_frame, text="扣款顺序…")
-            order_button.grid(row=0, column=3, padx=(0, 8))
-            ttk.Button(row_frame, text="删除", command=lambda: remove_row(row_id)).grid(row=0, column=4)
+            order_button.grid(row=0, column=4, padx=(0, 8))
+            ttk.Button(row_frame, text="删除", command=lambda: remove_row(row_id)).grid(row=0, column=5)
             route_summary = ttk.Label(row_frame, text="", style="Hint.TLabel", wraplength=830)
-            route_summary.grid(row=1, column=0, columnspan=5, sticky="w", pady=(3, 0))
+            route_summary.grid(row=1, column=0, columnspan=6, sticky="w", pady=(3, 0))
             row_state = {
                 "id": row_id,
                 "frame": row_frame,
@@ -9884,6 +10027,9 @@ class BookkeepingWindow:
                 "method_box": method_box,
                 "currency": currency_var,
                 "purpose": purpose_var,
+                "allocation_mode": mode_var,
+                "allocation_mode_explicit": mode_explicit,
+                "source_policies": source_policy_by_id,
                 "order": order_var,
                 "order_button": order_button,
             }
@@ -9893,6 +10039,9 @@ class BookkeepingWindow:
                 label = translate("扣款顺序…", self.language)
                 order_button.configure(text=f"{label} ({len(order_var)})" if order_var else label)
                 route_summary.configure(text=" → ".join(order_var))
+
+            def mode_changed(_event: Any = None) -> None:
+                mode_explicit[0] = True
 
             def method_changed(_event: Any = None) -> None:
                 selected = method_var.get().strip()
@@ -9915,7 +10064,7 @@ class BookkeepingWindow:
                 ttk.Label(
                     order_panel,
                     text=translate(
-                        "从上到下依次尝试扣款。可选择积分账户、钱包、预付卡、银行账户或信用卡；一条顺序内必须使用同一币种，积分只能参与JPY顺序。普通支付账户下拉框不显示积分。",
+                        "从上到下依次尝试扣款。可选择积分账户、钱包、预付卡、银行账户或信用卡；一条顺序内必须使用同一币种，积分只能参与JPY顺序。按顺序分摊会尽量扣除可用余额；整笔顺延会跳过不能独立支付整笔的来源；逐来源设置会显示每项的不足策略。全额无法覆盖时不写入任何部分流水。",
                         self.language,
                     ),
                     style="Hint.TLabel",
@@ -9951,6 +10100,29 @@ class BookkeepingWindow:
                         type_label.grid(
                             row=index, column=2, sticky="w", padx=(0, 8), pady=4
                         )
+                        if allocation_values.get(mode_var.get(), "split") == "per_source":
+                            account_id = str(int(account_by_name[account_name]["id"])) if account_name in account_by_name else ""
+                            policy_var = tk.StringVar(
+                                value=strategy_labels.get(source_policy_by_id.get(account_id, "partial"), strategy_labels["partial"])
+                            )
+                            policy_box = ttk.Combobox(
+                                route_frame,
+                                textvariable=policy_var,
+                                values=tuple(strategy_labels.values()),
+                                state="readonly",
+                                width=16,
+                            )
+                            policy_box.grid(row=index, column=3, sticky="ew", padx=(0, 6), pady=4)
+
+                            def policy_selected(
+                                _event: Any,
+                                identity: str = account_id,
+                                value: tk.StringVar = policy_var,
+                            ) -> None:
+                                if identity:
+                                    source_policy_by_id[identity] = strategy_values.get(value.get(), "partial")
+
+                            policy_box.bind("<<ComboboxSelected>>", policy_selected)
 
                         def account_selected(
                             _event: Any,
@@ -9967,6 +10139,7 @@ class BookkeepingWindow:
                                 else "普通账户"
                             )
                             label.configure(text=translate(caption, self.language))
+                            redraw_order()
 
                         box.bind("<<ComboboxSelected>>", account_selected)
                         ttk.Button(
@@ -9975,20 +10148,20 @@ class BookkeepingWindow:
                             width=3,
                             state="normal" if index else "disabled",
                             command=lambda pos=index: move_order_item(pos, -1),
-                        ).grid(row=index, column=3, padx=2)
+                        ).grid(row=index, column=4 if allocation_values.get(mode_var.get(), "split") == "per_source" else 3, padx=2)
                         ttk.Button(
                             route_frame,
                             text="↓",
                             width=3,
                             state="normal" if index < len(selected_order) - 1 else "disabled",
                             command=lambda pos=index: move_order_item(pos, 1),
-                        ).grid(row=index, column=4, padx=2)
+                        ).grid(row=index, column=5 if allocation_values.get(mode_var.get(), "split") == "per_source" else 4, padx=2)
                         ttk.Button(
                             route_frame,
                             text="删除",
                             state="normal" if len(selected_order) > 1 else "disabled",
                             command=lambda pos=index: remove_order_item(pos),
-                        ).grid(row=index, column=5, padx=(6, 0))
+                        ).grid(row=index, column=6 if allocation_values.get(mode_var.get(), "split") == "per_source" else 5, padx=(6, 0))
                     route_frame.columnconfigure(1, weight=1)
 
                 def move_order_item(index: int, offset: int) -> None:
@@ -10083,7 +10256,8 @@ class BookkeepingWindow:
 
             order_button.configure(command=edit_order)
             method_box.bind("<<ComboboxSelected>>", method_changed)
-            initial_method, initial_order = legacy_profile_values({
+            mode_box.bind("<<ComboboxSelected>>", mode_changed)
+            initial_method, initial_order, _initial_policies = legacy_profile_values({
                 "payment_method": payment_method,
                 "purpose": purpose,
                 "account_order": account_order or [],
@@ -10103,12 +10277,15 @@ class BookkeepingWindow:
             ).grid(row=3, column=0, sticky="ew", pady=(8, 0))
 
         for profile in self.payment_profiles:
-            method, order = legacy_profile_values(profile)
+            method, order, policies = legacy_profile_values(profile)
             add_row(
                 method,
                 profile["purpose"],
                 profile.get("currency", ""),
                 order,
+                str(profile.get("allocation_mode") or "split"),
+                policies,
+                profile.get("_allocation_mode_explicit", "allocation_mode" in profile),
             )
         if not rows:
             add_row()
@@ -10159,8 +10336,26 @@ class BookkeepingWindow:
                         parent=dialog,
                     )
                     return
-                profiles.append({"payment_method": method, "purpose": purpose, "account_order": order})
-                profiles[-1]["currency"] = "" if row["currency"].get() == "不限" else row["currency"].get()
+                mode = allocation_values.get(row["allocation_mode"].get(), "split")
+                sources = []
+                for name in order:
+                    account = account_by_name[name]
+                    account_id = str(int(account["id"]))
+                    strategy = row["source_policies"].get(account_id, "partial")
+                    sources.append({
+                        "account_id": account_id,
+                        "account_name": name,
+                        "insufficient_strategy": strategy if strategy in {"partial", "skip"} else "partial",
+                    })
+                profiles.append({
+                    "payment_method": method,
+                    "purpose": purpose,
+                    "account_order": order,
+                    "account_order_sources": sources,
+                    "allocation_mode": mode,
+                    "_allocation_mode_explicit": bool(row["allocation_mode_explicit"][0]),
+                    "currency": "" if row["currency"].get() == "不限" else row["currency"].get(),
+                })
             try:
                 expected_revision = self.payment_prompt_store.save_profiles(
                     profiles,

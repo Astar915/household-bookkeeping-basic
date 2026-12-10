@@ -14,7 +14,7 @@
     <img src="https://img.shields.io/badge/AI-双 Agent 工作流-EC4899?style=for-the-badge" alt="双 Agent 工作流" />
     <img src="https://img.shields.io/badge/License-MIT-16A34A?style=for-the-badge" alt="MIT License" />
   </p>
-  <p><strong>当前版本：0.2.3 · 双 Agent、地区设置与分类学习</strong></p>
+  <p><strong>当前版本：0.3.0 · 网页付款规则与桌面能力对齐</strong></p>
   <p><strong>LANGUAGE</strong><br />
   简体中文 · <a href="README.en.md">English</a> · <a href="README.ja.md">日本語</a></p>
 </div>

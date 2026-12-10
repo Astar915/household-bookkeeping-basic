@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import calendar
+import hashlib
 import json
 import re
 import sqlite3
@@ -21,6 +22,25 @@ from .food_categories import (
 
 class LedgerError(ValueError):
     """用户输入或账本状态不符合账务规则。"""
+
+
+def _point_reward_due_date(purchase_date: str, timing: str, timing_value: int = 0) -> str:
+    purchased = date.fromisoformat(str(purchase_date))
+    if timing == "immediate":
+        return (purchased + timedelta(days=1)).isoformat()
+    if timing == "after_days" and 1 <= timing_value <= 365:
+        return (purchased + timedelta(days=timing_value)).isoformat()
+    if timing == "monthly_day" and 1 <= timing_value <= 31:
+        year, month = purchased.year, purchased.month
+        for _ in range(2):
+            due = date(year, month, min(timing_value, calendar.monthrange(year, month)[1]))
+            if due > purchased:
+                return due.isoformat()
+            if month == 12:
+                year, month = year + 1, 1
+            else:
+                month += 1
+    raise ValueError("积分返还日期无效。")
 
 
 SCHEMA_SQL = """
@@ -196,6 +216,16 @@ CREATE TABLE IF NOT EXISTS credit_repayment_periods (
     updated_at TEXT NOT NULL,
     UNIQUE(rule_id, due_date)
 );
+CREATE TABLE IF NOT EXISTS credit_repayment_recovery_policies (
+    rule_id INTEGER PRIMARY KEY REFERENCES credit_repayment_rules(id) ON DELETE CASCADE,
+    recovery_mode TEXT NOT NULL DEFAULT 'same_day'
+        CHECK (recovery_mode IN ('same_day','next_month_day')),
+    recovery_day INTEGER NOT NULL DEFAULT 1 CHECK (recovery_day BETWEEN 1 AND 31)
+);
+CREATE TABLE IF NOT EXISTS credit_repayment_recoveries (
+    transaction_id INTEGER PRIMARY KEY REFERENCES transactions(id) ON DELETE CASCADE,
+    recovery_date TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS recurring_transaction_schedules (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL CHECK (length(trim(name)) > 0),
@@ -223,6 +253,53 @@ CREATE TABLE IF NOT EXISTS recurring_transaction_occurrences (
     created_at TEXT NOT NULL,
     UNIQUE(schedule_id, due_date)
 );
+CREATE TABLE IF NOT EXISTS point_reward_schedules (
+    purchase_transaction_id INTEGER PRIMARY KEY REFERENCES transactions(id) ON DELETE CASCADE,
+    payment_account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
+    points_account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
+    amount_minor INTEGER NOT NULL CHECK (amount_minor > 0),
+    due_date TEXT NOT NULL,
+    calculation_mode TEXT NOT NULL CHECK (calculation_mode IN ('rate','threshold')),
+    rate_bps INTEGER NOT NULL DEFAULT 0 CHECK (rate_bps BETWEEN 0 AND 10000),
+    step_jpy INTEGER NOT NULL DEFAULT 0 CHECK (step_jpy >= 0),
+    points_per_step INTEGER NOT NULL DEFAULT 0 CHECK (points_per_step >= 0),
+    timing TEXT NOT NULL CHECK (timing IN ('after_days','monthly_day')),
+    timing_value INTEGER NOT NULL CHECK (timing_value BETWEEN 1 AND 365),
+    rule_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK ((calculation_mode='rate' AND rate_bps BETWEEN 1 AND 10000 AND step_jpy=0 AND points_per_step=0)
+        OR (calculation_mode='threshold' AND rate_bps=0 AND step_jpy>0 AND points_per_step>0))
+);
+CREATE TABLE IF NOT EXISTS point_reward_schedule_extras (
+    id INTEGER PRIMARY KEY,
+    purchase_transaction_id INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+    rule_id TEXT NOT NULL,
+    payment_account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
+    points_account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
+    amount_minor INTEGER NOT NULL CHECK (amount_minor > 0),
+    due_date TEXT NOT NULL,
+    calculation_mode TEXT NOT NULL CHECK (calculation_mode IN ('rate','threshold')),
+    rate_bps INTEGER NOT NULL DEFAULT 0 CHECK (rate_bps BETWEEN 0 AND 10000),
+    step_jpy INTEGER NOT NULL DEFAULT 0 CHECK (step_jpy >= 0),
+    points_per_step INTEGER NOT NULL DEFAULT 0 CHECK (points_per_step >= 0),
+    timing TEXT NOT NULL CHECK (timing IN ('after_days','monthly_day')),
+    timing_value INTEGER NOT NULL CHECK (timing_value BETWEEN 1 AND 365),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(purchase_transaction_id,rule_id),
+    CHECK ((calculation_mode='rate' AND rate_bps BETWEEN 1 AND 10000 AND step_jpy=0 AND points_per_step=0)
+        OR (calculation_mode='threshold' AND rate_bps=0 AND step_jpy>0 AND points_per_step>0))
+);
+CREATE TABLE IF NOT EXISTS point_calendar_manual_schedules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    points_account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    due_date TEXT NOT NULL,
+    amount_minor INTEGER NOT NULL CHECK (amount_minor > 0),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(points_account_id,due_date)
+);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -236,6 +313,10 @@ CREATE INDEX IF NOT EXISTS idx_fixed_assets_balance_sheet ON fixed_assets(includ
 CREATE INDEX IF NOT EXISTS idx_recurring_schedule_due ON recurring_transaction_schedules(enabled, next_due_date);
 CREATE INDEX IF NOT EXISTS idx_food_purchase_date ON food_purchase_items(purchase_date, id);
 CREATE INDEX IF NOT EXISTS idx_food_consumption_date ON food_consumption_records(consumed_on, id);
+CREATE INDEX IF NOT EXISTS idx_point_reward_due ON point_reward_schedules(due_date,purchase_transaction_id);
+CREATE INDEX IF NOT EXISTS idx_point_reward_extra_due ON point_reward_schedule_extras(due_date,purchase_transaction_id);
+CREATE INDEX IF NOT EXISTS idx_point_reward_extra_account_due ON point_reward_schedule_extras(points_account_id,due_date);
+CREATE INDEX IF NOT EXISTS idx_point_calendar_manual_due ON point_calendar_manual_schedules(due_date,points_account_id);
 """
 
 
@@ -460,6 +541,7 @@ class Database:
         self._backup_before_recurring_transactions_migration()
         self._backup_before_balance_snapshot_migration()
         self._backup_before_fixed_assets_migration()
+        self._backup_before_point_reward_schema_migration()
         self.connection.executescript(SCHEMA_SQL)
         self._migrate_category_translation_languages()
         self._migrate_food_purchase_groups()
@@ -528,6 +610,35 @@ class Database:
         self._migrate_credit_repayment_schedules()
         self._migrate_credit_repayment_due_time()
         self.time_zone = self.get_time_zone()
+
+    def _backup_before_point_reward_schema_migration(self) -> None:
+        """Back up an existing desktop ledger before adding web reward-plan tables."""
+        if not self.path.exists():
+            return
+        tables = {
+            str(row[0]) for row in self.connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+        required = {
+            "point_reward_schedules",
+            "point_reward_schedule_extras",
+            "point_calendar_manual_schedules",
+        }
+        if "transactions" not in tables or required <= tables:
+            return
+        backup_root = (
+            self.path.parent.parent / "backups"
+            if self.path.parent.name.lower() == "data"
+            else self.path.parent / "backups"
+        )
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        target = backup_root / f"{self.path.stem}-before-point-reward-schema-{stamp}.sqlite3"
+        suffix = 1
+        while target.exists():
+            target = backup_root / f"{self.path.stem}-before-point-reward-schema-{stamp}-{suffix}.sqlite3"
+            suffix += 1
+        self.backup(target)
 
     def _migrate_category_translation_languages(self) -> None:
         schema = self.connection.execute(
@@ -1399,8 +1510,13 @@ class Database:
         account_fx_source: str | None = None,
         purchase_items: Sequence[str] = (),
         purchase_item_source: str = "parsed",
+        credit_recovery_date: str | None = None,
     ) -> int:
         date_text = parse_date(occurred_on, self.time_zone).isoformat()
+        recovery_date_text = (
+            parse_date(credit_recovery_date, self.time_zone).isoformat()
+            if credit_recovery_date is not None else None
+        )
         account_row = self.account(account_name) if account_name else None
         destination_row = self.account(to_account_name) if to_account_name else None
         currency_code = currency.upper()
@@ -1517,6 +1633,12 @@ class Database:
             category_id = None
             effect = "posted"
 
+        if recovery_date_text is not None:
+            if kind != "transfer" or destination_row is None or destination_row["account_type"] != "credit":
+                raise LedgerError("额度恢复日期只能用于转入信用卡的还款转账")
+            if recovery_date_text < date_text:
+                raise LedgerError("额度恢复日期不能早于实际还款日期")
+
         try:
             cursor = self.connection.execute(
                 """INSERT INTO transactions
@@ -1539,6 +1661,11 @@ class Database:
                     purchase_item_source, "unclassified",
                 )
             if effect == "posted":
+                if recovery_date_text is not None:
+                    self.connection.execute(
+                        "INSERT INTO credit_repayment_recoveries(transaction_id,recovery_date) VALUES (?,?)",
+                        (int(cursor.lastrowid), recovery_date_text),
+                    )
                 self._record_credit_recovery_points([int(cursor.lastrowid)])
                 self._sync_auto_point_reward(int(cursor.lastrowid))
             self.connection.commit()
@@ -1950,7 +2077,7 @@ class Database:
         return inserted
 
     def _sync_auto_point_reward(self, transaction_id: int) -> int:
-        """Keep web-configured automatic points rewards linked to their purchase."""
+        """Reconcile linked rewards and schedules without guessing note conditions."""
         reward_prefix = f"auto_point_reward:{int(transaction_id)}"
         transaction = self.connection.execute(
             """SELECT t.*,a.name AS account_name,a.account_type AS account_type
@@ -1960,96 +2087,244 @@ class Database:
         ).fetchone()
         if transaction is None or str(transaction["source"] or "").startswith("auto_point_reward:"):
             return 0
-
-        reward = self.connection.execute(
-            "SELECT id,source FROM transactions WHERE source=? OR source LIKE ? ORDER BY id LIMIT 1",
-            (reward_prefix, reward_prefix + ":%"),
-        ).fetchone()
-        rule = None
         try:
             configured = json.loads(self.get_setting("point_reward_rules_v1", "[]"))
         except (TypeError, ValueError):
             configured = []
-        if isinstance(configured, list) and transaction["account_id"] is not None:
-            for candidate in configured:
-                if not isinstance(candidate, dict) or candidate.get("enabled", True) is False:
-                    continue
-                try:
-                    matches = int(candidate.get("payment_account_id")) == int(transaction["account_id"])
-                    rate_bps = int(candidate.get("rate_bps"))
-                    points_account_id = int(candidate.get("points_account_id"))
-                except (TypeError, ValueError, OverflowError):
-                    continue
-                if matches and 1 <= rate_bps <= 10000:
-                    point_account = self.connection.execute(
-                        "SELECT id,name,account_type,currency,opening_date FROM accounts WHERE id=?",
-                        (points_account_id,),
-                    ).fetchone()
-                    if (point_account is not None and point_account["account_type"] == "points"
-                            and point_account["currency"] == "JPY"):
-                        rule = (point_account, rate_bps, int(transaction["account_id"]))
-                        break
-
-        eligible = (
+        configured = configured if isinstance(configured, list) else []
+        eligible = bool(
             transaction["kind"] == "expense"
             and transaction["balance_effect"] == "posted"
             and not bool(transaction["needs_review"])
             and transaction["account_id"] is not None
             and transaction["account_type"] != "points"
         )
-        reward_minor = 0
-        point_account = None
-        if eligible and rule is not None:
-            point_account, rate_bps, payment_account_id = rule
-            if str(transaction["occurred_on"]) >= str(point_account["opening_date"]):
-                if str(transaction["currency"]) == "JPY":
-                    basis_minor = int(transaction["amount_minor"])
-                elif transaction["jpy_equiv_minor"] is not None:
-                    basis_minor = int(transaction["jpy_equiv_minor"])
+        if not eligible:
+            configured = []
+        elif any(
+            isinstance(rule, dict) and rule.get("enabled", True) is not False
+            and str(rule.get("note") or "").strip()
+            and str(rule.get("payment_account_id") or "") == str(transaction["account_id"])
+            for rule in configured
+        ):
+            # Desktop has no configured note matcher. A conditional rule also
+            # suppresses the default rule for this payment account, matching
+            # the web behavior without treating a note as a positive match.
+            configured = []
+        else:
+            configured = [
+                rule for rule in configured
+                if isinstance(rule, dict) and not str(rule.get("note") or "").strip()
+            ]
+
+        today = regional_now(self.time_zone).date().isoformat()
+        reward_rules = []
+        for index, candidate in enumerate(configured):
+            if not isinstance(candidate, dict) or candidate.get("enabled", True) is False:
+                continue
+            try:
+                if any(isinstance(candidate.get(key), bool) for key in (
+                    "payment_account_id", "points_account_id", "rate_bps", "step_jpy",
+                    "points_per_step", "days_after", "monthly_day",
+                )):
+                    continue
+                payment_id = int(candidate.get("payment_account_id"))
+                points_id = int(candidate.get("points_account_id"))
+                if transaction["account_id"] is None or payment_id != int(transaction["account_id"]):
+                    continue
+                mode = str(candidate.get("mode", "rate"))
+                timing = str(candidate.get("timing", "immediate"))
+                rate_bps = int(candidate.get("rate_bps", 0))
+                step_jpy = int(candidate.get("step_jpy", 0))
+                points_per_step = int(candidate.get("points_per_step", 0))
+                if mode == "rate":
+                    if not 1 <= rate_bps <= 10000:
+                        continue
+                    step_jpy = points_per_step = 0
+                elif mode == "threshold":
+                    if not 1 <= step_jpy <= 1_000_000_000 or not 1 <= points_per_step <= 1_000_000_000:
+                        continue
+                    rate_bps = 0
                 else:
-                    basis_minor = 0
-                reward_minor = basis_minor * rate_bps // 10000
+                    continue
+                if timing == "after_days":
+                    timing_value = int(candidate.get("days_after", 0))
+                    if not 1 <= timing_value <= 365:
+                        continue
+                elif timing == "monthly_day":
+                    timing_value = int(candidate.get("monthly_day", 0))
+                    if not 1 <= timing_value <= 31:
+                        continue
+                elif timing == "immediate":
+                    timing_value = 0
+                else:
+                    continue
+            except (TypeError, ValueError, OverflowError):
+                continue
 
-        if reward_minor <= 0 or point_account is None:
-            if reward is not None:
-                self.connection.execute("DELETE FROM transactions WHERE id=?", (int(reward["id"]),))
-            return 0
+            points = self.connection.execute(
+                "SELECT id,name,account_type,currency,opening_date FROM accounts WHERE id=?",
+                (points_id,),
+            ).fetchone()
+            if (points is None or points["account_type"] != "points" or points["currency"] != "JPY"
+                    or str(transaction["occurred_on"]) < str(points["opening_date"])):
+                continue
+            if str(transaction["currency"]) == "JPY":
+                basis_minor = int(transaction["amount_minor"])
+            elif transaction["jpy_equiv_minor"] is not None:
+                basis_minor = int(transaction["jpy_equiv_minor"])
+            else:
+                basis_minor = 0
+            reward_minor = (basis_minor * rate_bps // 10000 if mode == "rate"
+                            else (basis_minor // step_jpy) * points_per_step)
+            if reward_minor > 9_223_372_036_854_775_807:
+                raise LedgerError("计算出的返还积分超出可记录范围，请调低每档返还积分。")
+            if reward_minor <= 0:
+                continue
+            try:
+                due_date = _point_reward_due_date(str(transaction["occurred_on"]), timing, timing_value)
+            except ValueError:
+                continue
+            rule_id = str(candidate.get("rule_id") or (
+                f"rule:{payment_id}:{points_id}:{mode}:{rate_bps}:{step_jpy}:"
+                f"{points_per_step}:{timing}:{timing_value}:{index}"
+            ))[:240]
+            if any(rule["rule_id"] == rule_id for rule in reward_rules):
+                continue
+            reward_rules.append({
+                "rule_id": rule_id,
+                "rule_key": hashlib.sha256(rule_id.encode("utf-8")).hexdigest()[:32],
+                "points_account": points,
+                "payment_account_id": payment_id,
+                "calculation_mode": mode,
+                "rate_bps": rate_bps,
+                "step_jpy": step_jpy,
+                "points_per_step": points_per_step,
+                "timing": timing,
+                "timing_value": timing_value,
+                "amount_minor": reward_minor,
+                "due_date": due_date,
+            })
 
+        reward_rules.sort(key=lambda rule: rule["rule_id"])
         category = self.connection.execute(
             "SELECT id FROM categories WHERE name='积分返还' AND kind='income' AND is_active=1",
         ).fetchone()
         if category is None:
-            if reward is not None:
-                self.connection.execute("DELETE FROM transactions WHERE id=?", (int(reward["id"]),))
-            return 0
+            reward_rules = []
 
-        reward_source = f"{reward_prefix}:{payment_account_id}:{int(point_account['id'])}:{rate_bps}"
-        description = f"积分返还 · {transaction['account_name'] or '账户'} · {transaction['description']}"[:300]
-        values = (
-            str(transaction["occurred_on"]), reward_minor, int(point_account["id"]), int(category["id"]),
-            description, str(transaction["created_at"]),
-        )
-        if reward is None:
-            self.connection.execute(
-                """INSERT INTO transactions
-                   (occurred_on,kind,amount_minor,currency,account_id,category_id,description,
-                    balance_effect,jpy_equiv_minor,needs_review,source,created_at)
-                   VALUES (?,'income',?,'JPY',?,?,?,'posted',?,0,?,?)""",
-                (values[0], values[1], values[2], values[3], values[4], values[1], reward_source, values[5]),
+        existing_rewards = self.connection.execute(
+            "SELECT id,source,occurred_on,created_at,balance_effect FROM transactions "
+            "WHERE source=? OR substr(source,1,?)=? ORDER BY id",
+            (reward_prefix, len(reward_prefix) + 1, reward_prefix + ":"),
+        ).fetchall()
+        existing_by_rule, legacy_rewards = {}, []
+        for existing in existing_rewards:
+            source = str(existing["source"] or "")
+            if ":rule:" in source:
+                rule_key = source.split(":rule:", 1)[1].split(":", 1)[0]
+                existing_by_rule[rule_key] = existing
+            else:
+                legacy_rewards.append(existing)
+
+        now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        delayed = []
+        used_reward_ids = set()
+        reward_total = 0
+        for rule in reward_rules:
+            points = rule["points_account"]
+            amount = int(rule["amount_minor"])
+            prefix = f"{reward_prefix}:rule:{rule['rule_key']}"
+            source = (
+                f"{prefix}:{rule['payment_account_id']}:{int(points['id'])}:"
+                f"{rule['calculation_mode']}:{rule['rate_bps']}:{rule['step_jpy']}:"
+                f"{rule['points_per_step']}:{rule['timing']}:{rule['timing_value']}"
             )
-        else:
-            self.connection.execute(
-                """UPDATE transactions
-                   SET occurred_on=?,kind='income',amount_minor=?,currency='JPY',account_id=?,
-                       to_account_id=NULL,to_amount_minor=NULL,category_id=?,description=?,
-                       balance_effect='posted',jpy_equiv_minor=?,fx_rate=NULL,fx_rate_date=NULL,
-                       fx_source=NULL,account_amount_minor=NULL,account_fx_rate=NULL,
-                       account_fx_rate_date=NULL,account_fx_source=NULL,needs_review=0,source=?,created_at=?
-                   WHERE id=?""",
-                (values[0], values[1], values[2], values[3], values[4], values[1], reward_source,
-                 values[5], int(reward["id"])),
+            reward = existing_by_rule.get(rule["rule_key"])
+            if reward is None and legacy_rewards and not used_reward_ids:
+                reward = legacy_rewards.pop(0)
+            legacy_early = bool(
+                reward is not None and ":rule:" not in str(reward["source"] or "")
+                and str(reward["occurred_on"]) < rule["due_date"]
             )
-        return reward_minor
+            already_posted = reward is not None and str(reward["balance_effect"]) == "posted" and not (
+                legacy_early and rule["due_date"] > today
+            )
+            if rule["due_date"] > today and not already_posted:
+                delayed.append(rule)
+                reward_total += amount
+                if reward is not None and legacy_early:
+                    self.connection.execute("DELETE FROM transactions WHERE id=?", (int(reward["id"]),))
+                continue
+
+            posted_date = str(reward["occurred_on"]) if already_posted else str(rule["due_date"])
+            if legacy_early:
+                posted_date = str(rule["due_date"])
+            created_at = str(reward["created_at"]) if already_posted and not legacy_early else now
+            description = f"积分返还 · {transaction['account_name'] or '账户'} · {transaction['description']}"[:300]
+            values = (
+                posted_date, amount, int(points["id"]), int(category["id"]), description,
+                amount, source, created_at,
+            )
+            if reward is None:
+                cursor = self.connection.execute(
+                    """INSERT INTO transactions
+                       (occurred_on,kind,amount_minor,currency,account_id,category_id,description,
+                        balance_effect,jpy_equiv_minor,needs_review,source,created_at)
+                       VALUES (?,'income',?,'JPY',?,?,?,'posted',?,0,?,?)""",
+                    values,
+                )
+                used_reward_ids.add(int(cursor.lastrowid))
+            else:
+                reward_id = int(reward["id"])
+                self.connection.execute(
+                    """UPDATE transactions
+                       SET occurred_on=?,kind='income',amount_minor=?,currency='JPY',account_id=?,
+                           to_account_id=NULL,to_amount_minor=NULL,category_id=?,description=?,
+                           balance_effect='posted',jpy_equiv_minor=?,fx_rate=NULL,fx_rate_date=NULL,
+                           fx_source=NULL,account_amount_minor=NULL,account_fx_rate=NULL,
+                           account_fx_rate_date=NULL,account_fx_source=NULL,needs_review=0,source=?,created_at=?
+                       WHERE id=?""",
+                    (*values, reward_id),
+                )
+                used_reward_ids.add(reward_id)
+            reward_total += amount
+
+        self.connection.execute("DELETE FROM point_reward_schedules WHERE purchase_transaction_id=?", (int(transaction_id),))
+        self.connection.execute("DELETE FROM point_reward_schedule_extras WHERE purchase_transaction_id=?", (int(transaction_id),))
+        for index, rule in enumerate(delayed):
+            timing = str(rule["timing"])
+            timing_value = int(rule["timing_value"])
+            if timing == "immediate":
+                timing, timing_value = "after_days", 1
+            points = rule["points_account"]
+            values = (
+                int(transaction_id), rule["rule_id"], int(rule["payment_account_id"]), int(points["id"]),
+                int(rule["amount_minor"]), str(rule["due_date"]), rule["calculation_mode"],
+                int(rule["rate_bps"]), int(rule["step_jpy"]), int(rule["points_per_step"]),
+                timing, timing_value, now, now,
+            )
+            if index == 0:
+                self.connection.execute(
+                    """INSERT INTO point_reward_schedules
+                       (purchase_transaction_id,rule_id,payment_account_id,points_account_id,amount_minor,due_date,
+                        calculation_mode,rate_bps,step_jpy,points_per_step,timing,timing_value,created_at,updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    values,
+                )
+            else:
+                self.connection.execute(
+                    """INSERT INTO point_reward_schedule_extras
+                       (purchase_transaction_id,rule_id,payment_account_id,points_account_id,amount_minor,due_date,
+                        calculation_mode,rate_bps,step_jpy,points_per_step,timing,timing_value,created_at,updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    values,
+                )
+
+        for reward in existing_rewards:
+            if int(reward["id"]) not in used_reward_ids:
+                self.connection.execute("DELETE FROM transactions WHERE id=?", (int(reward["id"]),))
+        return reward_total
 
     def add_credit_limit_snapshot(
         self, account_name: str, snapshot_date: str, limit: str | int, available: str | int, note: str = ""
@@ -2078,7 +2353,7 @@ class Database:
         return int(cursor.lastrowid)
 
     def _record_credit_recovery_points(self, transaction_ids: Sequence[int]) -> int:
-        """Save an automatic post-transaction limit snapshot for each affected card."""
+        """Append ordinary card points and rebuild when a movement changes event order."""
         ids = tuple(sorted({int(value) for value in transaction_ids}))
         if not ids:
             return 0
@@ -2098,23 +2373,55 @@ class Database:
 
         from .credit_management import credit_card_overview
 
+        card_ids = [int(row["id"]) for row in card_rows]
         overview = {
             int(item["account_id"]): item for item in credit_card_overview(self)
         }
-        inserted = 0
-        for card_row in card_rows:
-            account_id = int(card_row["id"])
-            state = overview.get(account_id)
-            if not state:
-                continue
-            event = self.connection.execute(
-                f"""SELECT occurred_on,created_at,id FROM transactions
-                    WHERE id IN ({placeholders})
-                      AND (account_id=? OR to_account_id=?)
-                    ORDER BY created_at DESC,id DESC LIMIT 1""",
+        for account_id in card_ids:
+            movements = self.connection.execute(
+                f"""SELECT t.id,t.occurred_on,t.created_at,r.recovery_date
+                    FROM transactions t
+                    LEFT JOIN credit_repayment_recoveries r ON r.transaction_id=t.id
+                    WHERE t.id IN ({placeholders})
+                      AND (t.account_id=? OR t.to_account_id=?)
+                    ORDER BY COALESCE(r.recovery_date,t.occurred_on),t.created_at,t.id""",
                 ids + (account_id, account_id),
+            ).fetchall()
+            if not movements:
+                continue
+            has_delayed_recovery = any(
+                row["recovery_date"] is not None
+                and str(row["recovery_date"]) > str(row["occurred_on"])
+                for row in movements
+            )
+            latest_point = self.connection.execute(
+                """SELECT snapshot_date,created_at,transaction_id
+                   FROM credit_limit_recovery_points WHERE account_id=?
+                   ORDER BY snapshot_date DESC,created_at DESC,transaction_id DESC,id DESC LIMIT 1""",
+                (account_id,),
             ).fetchone()
-            if event is None:
+            if latest_point:
+                point_key = (
+                    str(latest_point["snapshot_date"]), str(latest_point["created_at"]),
+                    int(latest_point["transaction_id"] or 0),
+                )
+                movement_keys = [
+                    (
+                        str(row["recovery_date"] or row["occurred_on"]),
+                        str(row["created_at"]), int(row["id"]),
+                    )
+                    for row in movements
+                ]
+                order_changed = min(movement_keys) <= point_key
+            else:
+                order_changed = False
+            if has_delayed_recovery or order_changed:
+                self._rebuild_credit_recovery_points([account_id])
+                continue
+
+            state = overview.get(account_id)
+            event = max(movements, key=lambda row: (str(row["created_at"]), int(row["id"])))
+            if state is None:
                 continue
             event_date = str(event["occurred_on"])
             event_created_at = str(event["created_at"])
@@ -2122,9 +2429,11 @@ class Database:
             anchor_created_at = state["snapshot_created_at"]
             if anchor_date and (
                 event_date < str(anchor_date)
-                or (event_date == str(anchor_date) and event_created_at <= str(anchor_created_at))
+                or (
+                    event_date == str(anchor_date)
+                    and event_created_at <= str(anchor_created_at or "")
+                )
             ):
-                # A later manual snapshot is already the authoritative balance.
                 continue
             self.connection.execute(
                 """INSERT OR REPLACE INTO credit_limit_recovery_points
@@ -2137,8 +2446,10 @@ class Database:
                     event_created_at,
                 ),
             )
-            inserted += 1
-        return inserted
+        return int(self.connection.execute(
+            f"SELECT COUNT(*) FROM credit_limit_recovery_points WHERE transaction_id IN ({placeholders})",
+            ids,
+        ).fetchone()[0])
 
     def credit_snapshot_history(self, account_id: int, limit: int = 100) -> list[dict[str, Any]]:
         if not 1 <= limit <= 500:
@@ -2176,11 +2487,12 @@ class Database:
         if account is None or account["account_type"] != "credit":
             raise LedgerError("找不到对应的信用卡账户")
         rows = self.connection.execute(
-            """SELECT t.id,t.occurred_on,t.kind,t.description,t.created_at,
+            """SELECT t.id,t.occurred_on,t.kind,t.description,t.created_at,r.recovery_date,
                       CASE WHEN t.account_id=? THEN COALESCE(t.account_amount_minor,t.amount_minor)
                            ELSE t.to_amount_minor END AS card_amount_minor,
                       CASE WHEN t.account_id=? THEN 'out' ELSE 'in' END AS direction
                FROM transactions t
+               LEFT JOIN credit_repayment_recoveries r ON r.transaction_id=t.id
                WHERE t.balance_effect='posted' AND (t.account_id=? OR t.to_account_id=?)
                ORDER BY t.occurred_on DESC,t.created_at DESC,t.id DESC LIMIT ?""",
             (account_id, account_id, account_id, account_id, limit),
@@ -2768,19 +3080,28 @@ class Database:
             available_minor = int(snapshot["available_minor"])
             movements = self.connection.execute(
                 """SELECT id,occurred_on,created_at,kind,amount_minor,currency,account_amount_minor,
-                          to_amount_minor,account_id,to_account_id
-                   FROM transactions
+                          to_amount_minor,account_id,to_account_id,r.recovery_date,
+                          COALESCE(r.recovery_date,t.occurred_on) AS credit_date
+                   FROM transactions t
+                   LEFT JOIN credit_repayment_recoveries r ON r.transaction_id=t.id
                    WHERE balance_effect='posted'
-                     AND (occurred_on>? OR (occurred_on=? AND (
-                          created_at>? OR (created_at=? AND id>0))))
                      AND (account_id=? OR to_account_id=?)
-                   ORDER BY occurred_on,created_at,id""",
-                (
-                    snapshot["snapshot_date"], snapshot["snapshot_date"],
-                    snapshot["created_at"], snapshot["created_at"], account_id, account_id,
-                ),
+                   ORDER BY credit_date,created_at,id""",
+                (account_id, account_id),
             ).fetchall()
             for movement in movements:
+                event_date = str(movement["credit_date"])
+                delayed_recovery = (
+                    movement["recovery_date"] is not None
+                    and str(movement["recovery_date"]) > str(movement["occurred_on"])
+                )
+                if event_date < str(snapshot["snapshot_date"]):
+                    continue
+                if event_date == str(snapshot["snapshot_date"]):
+                    if delayed_recovery:
+                        continue
+                    if str(movement["created_at"]) < str(snapshot["created_at"]):
+                        continue
                 delta = 0
                 if movement["kind"] == "expense" and movement["account_id"] == account_id:
                     delta -= int(
@@ -2807,7 +3128,7 @@ class Database:
                        (account_id,transaction_id,snapshot_date,limit_minor,available_minor,created_at)
                        VALUES (?,?,?,?,?,?)""",
                     (
-                        account_id, int(movement["id"]), movement["occurred_on"],
+                        account_id, int(movement["id"]), event_date,
                         limit_minor, available_minor, movement["created_at"],
                     ),
                 )

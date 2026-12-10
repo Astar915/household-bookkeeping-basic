@@ -1,12 +1,31 @@
+param(
+    [string]$OutputDirectory = ""
+)
+
 $ErrorActionPreference = "Stop"
 
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$BuildEnvironment = Join-Path ([System.IO.Path]::GetTempPath()) "household-bookkeeping-pyinstaller-0.2.3"
+$Version = (Get-Content -LiteralPath (Join-Path $Root "VERSION") -Raw).Trim()
+if ($Version -notmatch '^\d+\.\d+\.\d+$') {
+    throw "VERSION must contain a semantic version such as 0.3.0."
+}
+if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
+    $OutputDirectory = Join-Path $Root "dist\v$Version"
+}
+elseif (-not [System.IO.Path]::IsPathRooted($OutputDirectory)) {
+    $OutputDirectory = Join-Path $Root $OutputDirectory
+}
+$DistPath = [System.IO.Path]::GetFullPath($OutputDirectory)
+$BuildEnvironment = Join-Path ([System.IO.Path]::GetTempPath()) "household-bookkeeping-pyinstaller-$Version"
 $BuildPython = Join-Path $BuildEnvironment "Scripts\python.exe"
-$DistPath = Join-Path $Root "dist"
 $ExecutablePath = Join-Path $DistPath "HouseholdBookkeeping-Windows-x64.exe"
-$WorkPath = Join-Path ([System.IO.Path]::GetTempPath()) "household-bookkeeping-pyinstaller-work"
-$SpecPath = Join-Path ([System.IO.Path]::GetTempPath()) "household-bookkeeping-pyinstaller-spec"
+$WorkPath = Join-Path ([System.IO.Path]::GetTempPath()) "household-bookkeeping-pyinstaller-work-$Version"
+$SpecPath = Join-Path ([System.IO.Path]::GetTempPath()) "household-bookkeeping-pyinstaller-spec-$Version"
+
+if (Test-Path -LiteralPath $DistPath) {
+    throw "Refusing to overwrite existing build output: $DistPath"
+}
+New-Item -ItemType Directory -Path $DistPath | Out-Null
 
 # The user's Windows profile may contain characters that the active console
 # code page cannot print. Keep pip/PyInstaller diagnostics UTF-8 safe.

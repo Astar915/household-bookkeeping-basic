@@ -27,9 +27,17 @@ async function dispatchEngine(request, env) {
   const order=[preferred,1-preferred].sort((a,b)=>
     Number((unhealthyUntil.get(a)||0)>Date.now())-Number((unhealthyUntil.get(b)||0)>Date.now()));
   const safeRead=["GET","HEAD"].includes(request.method);
-  const attempts=safeRead?order:[order[0]];
+  // Agent preparation is deferred and identified by a durable operation ID.
+  // A Python Worker 503 means its route did not accept the step, so retry that
+  // explicit unavailable response on the other engine. Do not retry arbitrary
+  // 5xx responses or transport exceptions: those may follow a committed write.
+  const safeAgentAdvance=path==="/__internal/job/advance"
+    &&request.method==="POST"
+    &&request.headers.get("X-App-Job-Action")==="agent_prepare";
+  const attempts=safeRead||safeAgentAdvance?order:[order[0]];
   let lastDiagnostic=null;
-  for(const index of attempts){
+  for(let attempt=0;attempt<attempts.length;attempt++){
+    const index=attempts[attempt];
     try{
       const headers=new Headers(request.headers);
       // Never trust caller-supplied transport credentials. These values travel
@@ -48,10 +56,13 @@ async function dispatchEngine(request, env) {
         lastDiagnostic=safeDiagnostic(result?.diagnostic)||lastDiagnostic;
       }catch{}
       await response.body?.cancel().catch(()=>{});
+      const retrySecondary=safeRead||(safeAgentAdvance&&response.status===503&&attempt===0);
+      if(!retrySecondary)return unavailable(lastDiagnostic);
     }catch{
       // Do not log exceptions, headers, URLs or bodies here: an engine failure
       // can occur before Python's own sanitized error handling is initialized.
       unhealthyUntil.set(index,Date.now()+30000);
+      if(safeAgentAdvance)return unavailable(lastDiagnostic);
     }
   }
   return unavailable(lastDiagnostic);

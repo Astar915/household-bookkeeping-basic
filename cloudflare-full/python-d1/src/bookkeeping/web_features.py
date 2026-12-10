@@ -49,7 +49,8 @@ from .region_time import (
     DEFAULT_TIME_ZONE, is_supported_time_zone, normalize_time_zone,
     regional_now, regional_today,
 )
-from .payment_preferences import PaymentPromptStore
+from .payment_preferences import PaymentPromptSettingsConflict, PaymentPromptStore
+from .point_rewards import process_due_point_rewards
 from .recurring_transactions import (
     list_recurring_schedules, save_recurring_schedule, delete_recurring_schedule,
     set_recurring_schedule_enabled, process_due_recurring_transactions,
@@ -167,6 +168,8 @@ class MobileWorkspace:
         if not self.receipt_image_archive_enabled():
             value["saveImages"] = False
         value.setdefault("cloud", {})
+        value.setdefault("pointRewardWarnings", [])
+        value.setdefault("deleteLinkedPointRewards", True)
         return value
 
     def local_now(self, uid):
@@ -195,6 +198,8 @@ class MobileWorkspace:
     def public_settings(self, uid):
         cfg = deepcopy(self.config(uid))
         cfg["pointRewardRules"] = []
+        cfg["pointRewardRevision"] = hashlib.sha256(b"[]").hexdigest()
+        cfg["deleteLinkedPointRewards"] = True
         for profile in cfg["profiles"]:
             profile["keyPresent"] = bool(profile.pop("api_key", ""))
         for cloud in cfg["cloud"].values():
@@ -213,8 +218,12 @@ class MobileWorkspace:
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 ).fetchall()}
                 if {"accounts", "settings"} <= tables:
+                    cfg["deleteLinkedPointRewards"] = db.get_setting(
+                        "delete_linked_point_rewards_v1", "true"
+                    ).strip().lower() not in {"0", "false", "no", "off"}
                     aliases = {}
                     account_rows = db.connection.execute("SELECT id,name FROM accounts").fetchall()
+                    accounts_by_id = {str(int(account["id"])): str(account["name"]) for account in account_rows}
                     active_names = {str(account["name"]) for account in account_rows}
                     for account in account_rows:
                         current_name = str(account["name"])
@@ -230,7 +239,20 @@ class MobileWorkspace:
                     for profile in payment_profiles:
                         if profile.get("payment_method") in aliases:
                             profile["payment_method"] = aliases[profile["payment_method"]]
-                        if isinstance(profile.get("account_order"), list):
+                        sources = profile.get("account_order_sources")
+                        if isinstance(sources, list) and len(sources) == len(profile.get("account_order") or []):
+                            normalized_order = []
+                            for source in sources:
+                                if not isinstance(source, dict):
+                                    continue
+                                account_id = str(source.get("account_id") or "")
+                                current_name = accounts_by_id.get(account_id)
+                                if current_name:
+                                    source["account_name"] = current_name
+                                normalized_order.append(str(source.get("account_name") or ""))
+                            if len(normalized_order) == len(sources):
+                                profile["account_order"] = normalized_order
+                        elif isinstance(profile.get("account_order"), list):
                             profile["account_order"] = [
                                 aliases.get(name, name) for name in profile["account_order"]
                             ]
@@ -242,8 +264,12 @@ class MobileWorkspace:
                                 purpose = purpose.replace(previous_name, current_name)
                             profile["purpose"] = purpose
                     point_rules = []
+                    point_rules_raw = db.get_setting("point_reward_rules_v1", "[]")
+                    cfg["pointRewardRevision"] = hashlib.sha256(
+                        point_rules_raw.encode("utf-8")
+                    ).hexdigest()
                     try:
-                        configured_point_rules = json.loads(db.get_setting("point_reward_rules_v1", "[]"))
+                        configured_point_rules = json.loads(point_rules_raw)
                     except (TypeError, ValueError):
                         configured_point_rules = []
                     if isinstance(configured_point_rules, list):
@@ -251,9 +277,20 @@ class MobileWorkspace:
                             if not isinstance(rule, dict):
                                 continue
                             try:
+                                if any(isinstance(rule.get(key), bool) for key in (
+                                    "payment_account_id", "points_account_id", "rate_bps", "step_jpy",
+                                    "points_per_step", "days_after", "monthly_day",
+                                )):
+                                    continue
                                 payment_id = int(rule.get("payment_account_id"))
                                 points_id = int(rule.get("points_account_id"))
-                                rate_bps = int(rule.get("rate_bps"))
+                                calculation_mode = str(rule.get("mode", "rate"))
+                                timing = str(rule.get("timing", "immediate"))
+                                rate_bps = int(rule.get("rate_bps", 0))
+                                step_jpy = int(rule.get("step_jpy", 0))
+                                points_per_step = int(rule.get("points_per_step", 0))
+                                days_after = int(rule.get("days_after", 0))
+                                monthly_day = int(rule.get("monthly_day", 0))
                             except (TypeError, ValueError, OverflowError):
                                 continue
                             payment = db.connection.execute(
@@ -266,14 +303,44 @@ class MobileWorkspace:
                             ).fetchone()
                             if (payment is None or payment["account_type"] == "points"
                                     or points is None or points["account_type"] != "points"
-                                    or points["currency"] != "JPY" or not 1 <= rate_bps <= 10000):
+                                    or points["currency"] != "JPY"):
+                                continue
+                            if calculation_mode == "rate":
+                                if not 1 <= rate_bps <= 10000:
+                                    continue
+                                step_jpy = points_per_step = 0
+                            elif calculation_mode == "threshold":
+                                if not 1 <= step_jpy <= 1_000_000_000 or not 1 <= points_per_step <= 1_000_000_000:
+                                    continue
+                                rate_bps = 0
+                            else:
+                                continue
+                            if timing == "after_days":
+                                if not 1 <= days_after <= 365:
+                                    continue
+                                monthly_day = 0
+                            elif timing == "monthly_day":
+                                if not 1 <= monthly_day <= 31:
+                                    continue
+                                days_after = 0
+                            elif timing == "immediate":
+                                days_after = monthly_day = 0
+                            else:
                                 continue
                             point_rules.append({
+                                "rule_id": str(rule.get("rule_id") or f"legacy:{payment_id}:{len(point_rules)}"),
                                 "payment_account_id": payment_id,
                                 "payment_account_name": str(payment["name"]),
                                 "points_account_id": points_id,
                                 "points_account_name": str(points["name"]),
+                                "mode": calculation_mode,
                                 "rate_bps": rate_bps,
+                                "step_jpy": step_jpy,
+                                "points_per_step": points_per_step,
+                                "timing": timing,
+                                "days_after": days_after,
+                                "monthly_day": monthly_day,
+                                "note": str(rule.get("note") or "")[:500],
                                 "enabled": rule.get("enabled", True) is not False,
                             })
                     cfg["pointRewardRules"] = point_rules
@@ -331,12 +398,25 @@ class MobileWorkspace:
                         "transactions": db.credit_transaction_history(card["account_id"]),
                     } for card in cards
                 }
+                point_calendars = {}
+                calendar_start_index = int(current_date[:4]) * 12 + int(current_date[5:7]) - 1 - 11
+                calendar_start_year = calendar_start_index // 12
+                calendar_start_month = calendar_start_index % 12 + 1
+                for account in db.connection.execute(
+                    "SELECT id FROM accounts WHERE account_type='points' AND currency='JPY' ORDER BY id"
+                ).fetchall():
+                    account_id = int(account["id"])
+                    point_calendars[str(account_id)] = db.point_calendar_months(
+                        account_id, calendar_start_year, calendar_start_month, 14,
+                    )
                 errors, reviews = db.validate()
                 value = {
                     "date": current_date, "cash": managed_balances(db),
                     "cards": cards, "creditHistory": history,
                     "repaymentPlans": credit_repayment_schedules(db),
                     "recurring": list_recurring_schedules(db),
+                    "pendingPointRewards": db.pending_point_reward_schedules(),
+                    "pointCalendars": point_calendars,
                     "assets": db.list_fixed_assets(),
                     "investments": investments,
                     "balanceSheet": build_balance_sheet(db, current_date),
@@ -633,61 +713,178 @@ class MobileWorkspace:
             if any(key[0] == uid for key in self.locks):
                 raise LedgerError("请先等待当前 Agent 请求完成。")
             rules = data.get("profiles", [])
+            if not isinstance(rules, list):
+                raise LedgerError("付款规则格式无效，请刷新后重试。")
             db = Database(self.db_path(uid))
             try:
+                account_rows = db.connection.execute(
+                    "SELECT id,name,account_type,currency FROM accounts"
+                ).fetchall()
+                accounts_by_id = {str(int(row["id"])): row for row in account_rows}
                 for rule in rules:
+                    if not isinstance(rule, dict):
+                        raise LedgerError("付款规则格式无效，请刷新后重试。")
                     parent = db.account(rule["payment_method"])
                     if parent["account_type"] == "points":
                         raise LedgerError("普通支付账户不能选择积分。")
                     order = rule.get("account_order", [rule["payment_method"]])
-                    currencies = {db.account(name)["currency"] for name in order}
+                    sources = rule.get("account_order_sources")
+                    allocation_mode = str(rule.get("allocation_mode") or "split")
+                    if sources is not None:
+                        if not isinstance(sources, list) or len(sources) != len(order):
+                            raise LedgerError("每个扣款来源都必须绑定一个账户和不足处理策略。")
+                        normalized_sources = []
+                        normalized_order = []
+                        seen_source_ids = set()
+                        for source in sources:
+                            if not isinstance(source, dict):
+                                raise LedgerError("扣款来源账户引用无效。")
+                            raw_id = source.get("account_id")
+                            if isinstance(raw_id, bool) or not isinstance(raw_id, (str, int)):
+                                raise LedgerError("扣款来源账户引用无效。")
+                            try:
+                                source_id = str(int(raw_id))
+                            except (TypeError, ValueError):
+                                raise LedgerError("扣款来源账户引用无效。") from None
+                            account = accounts_by_id.get(source_id)
+                            if account is None:
+                                raise LedgerError("扣款顺序中有账户已删除或无法识别，请移除该来源后再保存。")
+                            if source_id in seen_source_ids:
+                                raise LedgerError("扣款顺序不能包含重复账户。")
+                            seen_source_ids.add(source_id)
+                            strategy = source.get("insufficient_strategy")
+                            if strategy not in {"partial", "skip"}:
+                                raise LedgerError("不足处理策略只能选择可付一部分或不足时跳过。")
+                            name = str(account["name"])
+                            normalized_order.append(name)
+                            normalized_sources.append({
+                                "account_id": source_id,
+                                "account_name": name,
+                                "insufficient_strategy": strategy,
+                            })
+                        rule["account_order"] = normalized_order
+                        rule["account_order_sources"] = normalized_sources
+                        order_accounts = [accounts_by_id[source["account_id"]] for source in normalized_sources]
+                    else:
+                        order_accounts = [db.account(name) for name in order]
+                        if allocation_mode == "per_source":
+                            raise LedgerError("逐来源模式要求每个扣款来源都绑定账户和处理策略。")
+                    currencies = {account["currency"] for account in order_accounts}
                     if len(currencies) != 1:
                         raise LedgerError("一个扣款顺序必须使用同一币种。")
                     if rule.get("currency") and rule["currency"] not in currencies:
                         raise LedgerError("规则币种必须与扣款账户一致。")
-                self.stores(uid)["payment_store"].save_profiles(rules, expected_revision=data.get("revision"))
+                try:
+                    revision = self.stores(uid)["payment_store"].save_profiles(
+                        rules, expected_revision=data.get("revision"),
+                    )
+                except PaymentPromptSettingsConflict as exc:
+                    raise LedgerError("付款规则已在其他设备更新，请载入最新规则后手动合并。") from exc
             finally:
                 db.close()
             self.after_write(uid)
-            return {"message": "付款规则已保存。"}
+            return {"message": "付款规则已保存。", "revision": revision}
         if action == "point_rewards":
             if any(key[0] == uid for key in self.locks):
                 raise LedgerError("请先等待当前 Agent 请求完成。")
             rules = data.get("rules", [])
             if not isinstance(rules, list) or len(rules) > 100:
                 raise LedgerError("积分返还规则无效，最多可设置100条。")
+            delete_linked_rewards = data.get("deleteLinkedPointRewards", True)
+            if not isinstance(delete_linked_rewards, bool):
+                raise LedgerError("删除账目时的积分处理设置无效，请刷新页面后重试。")
             db = Database(self.db_path(uid))
             try:
                 db.initialize()
+                current_rules_raw = db.get_setting("point_reward_rules_v1", "[]")
+                expected_revision = data.get("revision")
+                current_revision = hashlib.sha256(current_rules_raw.encode("utf-8")).hexdigest()
+                if expected_revision is not None and str(expected_revision) != current_revision:
+                    raise LedgerError("积分返还规则已在其他设备更新，请载入最新规则后手动合并。")
                 accounts = {
                     int(row["id"]): row for row in db.connection.execute(
                         "SELECT id,name,account_type,currency FROM accounts"
                     ).fetchall()
                 }
                 normalized = []
-                payment_ids = set()
+                blank_note_payment_ids = set()
+                rule_ids = set()
                 for rule in rules:
                     if not isinstance(rule, dict):
                         raise LedgerError("积分返还规则格式无效，请刷新页面后重试。")
-                    values = (rule.get("payment_account_id"), rule.get("points_account_id"), rule.get("rate_bps"))
-                    if any(isinstance(value, bool) or not isinstance(value, int) for value in values):
-                        raise LedgerError("请为每条规则选择付款账户、积分账户和返还比例。")
-                    payment_id, points_id, rate_bps = values
+                    payment_id = rule.get("payment_account_id")
+                    points_id = rule.get("points_account_id")
+                    if any(isinstance(value, bool) or not isinstance(value, int) or value <= 0
+                           for value in (payment_id, points_id)):
+                        raise LedgerError("请为每条规则选择有效的付款账户和积分账户。")
+                    calculation_mode = str(rule.get("mode", "rate"))
+                    timing = str(rule.get("timing", "immediate"))
+                    def integer_value(key, default=0):
+                        value = rule.get(key, default)
+                        if isinstance(value, bool) or not isinstance(value, int):
+                            raise LedgerError("积分返还规则中的数字格式无效，请检查后重试。")
+                        return value
+
+                    rate_bps = integer_value("rate_bps")
+                    step_jpy = integer_value("step_jpy")
+                    points_per_step = integer_value("points_per_step")
+                    days_after = integer_value("days_after")
+                    monthly_day = integer_value("monthly_day")
+                    note = str(rule.get("note") or "").strip()
+                    if len(note) > 500:
+                        raise LedgerError("返还规则备注最多500个字符。")
+                    rule_id = str(rule.get("rule_id") or "").strip()
+                    if not rule_id:
+                        rule_id = secrets.token_hex(12)
+                    if len(rule_id) > 80 or not re.fullmatch(r"[A-Za-z0-9:_-]+", rule_id):
+                        raise LedgerError("返还规则编号无效，请刷新页面后重试。")
+                    if rule_id in rule_ids:
+                        raise LedgerError("返还规则编号重复，请刷新页面后重试。")
+                    rule_ids.add(rule_id)
                     payment = accounts.get(payment_id)
                     points = accounts.get(points_id)
                     if payment is None or payment["account_type"] == "points":
                         raise LedgerError("请选择有效的普通付款账户。")
                     if points is None or points["account_type"] != "points" or points["currency"] != "JPY":
                         raise LedgerError("返还积分必须存入已设置的积分账户。")
-                    if not 1 <= rate_bps <= 10000:
-                        raise LedgerError("返还比例必须大于0且不超过100%。")
-                    if payment_id in payment_ids:
-                        raise LedgerError("同一个付款账户只能设置一条返还规则。")
-                    payment_ids.add(payment_id)
+                    if calculation_mode == "rate":
+                        if not 1 <= rate_bps <= 10000:
+                            raise LedgerError("返还比例必须大于0且不超过100%。")
+                        step_jpy = points_per_step = 0
+                    elif calculation_mode == "threshold":
+                        if not 1 <= step_jpy <= 1_000_000_000 or not 1 <= points_per_step <= 1_000_000_000:
+                            raise LedgerError("每档消费金额和返还积分必须是1至1,000,000,000之间的整数。")
+                        rate_bps = 0
+                    else:
+                        raise LedgerError("请选择有效的积分计算方式。")
+                    if timing == "immediate":
+                        days_after = monthly_day = 0
+                    elif timing == "after_days":
+                        if not 1 <= days_after <= 365:
+                            raise LedgerError("延迟到账天数必须是1至365天之间的整数。")
+                        monthly_day = 0
+                    elif timing == "monthly_day":
+                        if not 1 <= monthly_day <= 31:
+                            raise LedgerError("每月到账日期必须是1日至31日。")
+                        days_after = 0
+                    else:
+                        raise LedgerError("请选择有效的积分到账时间。")
+                    if not note:
+                        if payment_id in blank_note_payment_ids:
+                            raise LedgerError("同一个付款账户只能有一条不带备注的默认返还规则。")
+                        blank_note_payment_ids.add(payment_id)
                     normalized.append({
+                        "rule_id": rule_id,
                         "payment_account_id": payment_id,
                         "points_account_id": points_id,
+                        "mode": calculation_mode,
                         "rate_bps": rate_bps,
+                        "step_jpy": step_jpy,
+                        "points_per_step": points_per_step,
+                        "timing": timing,
+                        "days_after": days_after,
+                        "monthly_day": monthly_day,
+                        "note": note,
                         "enabled": rule.get("enabled", True) is not False,
                     })
                 db.set_setting(
@@ -695,10 +892,19 @@ class MobileWorkspace:
                     json.dumps(normalized, ensure_ascii=False, separators=(",", ":")),
                     "Automatic points rewards by payment account",
                 )
+                db.set_setting(
+                    "delete_linked_point_rewards_v1",
+                    "true" if delete_linked_rewards else "false",
+                    "Delete linked posted rewards when deleting a purchase",
+                )
             finally:
                 db.close()
             self.after_write(uid)
-            return {"message": "积分返还规则已保存。", "count": len(normalized)}
+            saved_rules_raw = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
+            return {
+                "message": "积分返还规则已保存。", "count": len(normalized),
+                "revision": hashlib.sha256(saved_rules_raw.encode("utf-8")).hexdigest(),
+            }
         if action == "agent_reset":
             agent = str(data.get("agent", "bookkeeping"))
             if agent == "ledger_query":
@@ -720,11 +926,146 @@ class MobileWorkspace:
             db.initialize()
             db.time_zone = self.config(uid).get("timeZone", DEFAULT_TIME_ZONE)
             result = {"message": "已保存。"}
-            if action in {"delete_transaction", "delete_account", "delete_asset", "delete_recurring",
+            if action in {"delete_transaction", "delete_transactions", "delete_account", "delete_asset", "delete_recurring",
                           "delete_food", "restore_credit", "delete_category"}:
                 self._confirmed(data)
                 self.backup(uid, "before-change", full=True)
-            if action == "reconcile":
+            if action == "point_calendar_set":
+                account_id = data.get("accountId")
+                if isinstance(account_id, bool) or not isinstance(account_id, int):
+                    raise LedgerError("请选择有效的积分账户。")
+                result["pointCalendar"] = db.set_point_calendar_total(
+                    account_id, str(data.get("date") or ""), data.get("amount"),
+                )
+                result["message"] = "积分日历已更新。"
+            elif action == "point_calendar_pending_set":
+                account_id = data.get("accountId")
+                if isinstance(account_id, bool) or not isinstance(account_id, int):
+                    raise LedgerError("请选择有效的积分账户。")
+                result["pointCalendar"] = db.set_point_calendar_pending_total(
+                    account_id, str(data.get("date") or ""), data.get("amount"),
+                )
+                result["message"] = "待到账积分计划已更新。"
+            elif action == "point_reward_correct":
+                transaction_id = data.get("transactionId")
+                points_id = data.get("pointsAccountId")
+                basis_minor = data.get("basisMinor")
+                if isinstance(transaction_id, bool) or not isinstance(transaction_id, int) or transaction_id <= 0:
+                    raise LedgerError("请选择有效的消费记录。")
+                transaction = db.connection.execute(
+                    "SELECT t.id,t.occurred_on,t.kind,t.account_id,t.balance_effect,t.needs_review,t.source,"
+                    "t.currency,t.jpy_equiv_minor "
+                    "FROM transactions t WHERE t.id=?",
+                    (transaction_id,),
+                ).fetchone()
+                if (transaction is None or transaction["kind"] != "expense"
+                        or transaction["balance_effect"] != "posted" or bool(transaction["needs_review"])
+                        or transaction["account_id"] is None
+                        or str(transaction["source"] or "").startswith("auto_point_reward:")):
+                    raise LedgerError("所选记录已变化或不是有效的已入账消费，请刷新后重试。")
+                payment_id = int(transaction["account_id"])
+                if "savedRuleIds" in data:
+                    if transaction["currency"] != "JPY" and transaction["jpy_equiv_minor"] is None:
+                        raise LedgerError("这笔消费缺少日元参考汇率，请手动填写积分参考金额。")
+                    rule_ids = data["savedRuleIds"]
+                    if (not isinstance(rule_ids, list) or not 1 <= len(rule_ids) <= 100
+                            or any(not isinstance(value, str) or not value for value in rule_ids)
+                            or len(set(rule_ids)) != len(rule_ids)):
+                        raise LedgerError("请选择有效的已保存积分规则。")
+                    rules_raw = db.get_setting("point_reward_rules_v1", "[]")
+                    if str(data.get("ruleRevision") or "") != hashlib.sha256(rules_raw.encode("utf-8")).hexdigest():
+                        raise LedgerError("积分返还规则已更新，请刷新后重试。")
+                    configured = json.loads(rules_raw)
+                    selected = [
+                        rule for rule in configured
+                        if isinstance(rule, dict) and rule.get("enabled", True) is not False
+                        and rule.get("payment_account_id") == payment_id
+                        and rule.get("rule_id") in rule_ids
+                    ]
+                    if {rule["rule_id"] for rule in selected} != set(rule_ids):
+                        raise LedgerError("所选积分规则不再适用于该付款账户，请刷新后重试。")
+                    with db.connection:
+                        reward_minor = db._sync_auto_point_reward(transaction_id, rule_overrides=selected)
+                else:
+                    if isinstance(points_id, bool) or not isinstance(points_id, int) or points_id <= 0:
+                        raise LedgerError("请选择有效的积分账户。")
+                    if (isinstance(basis_minor, bool) or not isinstance(basis_minor, int)
+                            or not 0 <= basis_minor <= 9_223_372_036_854_775_807):
+                        raise LedgerError("积分参考金额必须是0至可记录范围内的日元整数。")
+                    points_account = db.connection.execute(
+                        "SELECT id,account_type,currency FROM accounts WHERE id=?", (points_id,),
+                    ).fetchone()
+                    if (points_account is None or points_account["account_type"] != "points"
+                            or points_account["currency"] != "JPY"):
+                        raise LedgerError("请选择有效的日元积分账户。")
+                    mode = str(data.get("mode") or "")
+                    timing = str(data.get("timing") or "immediate")
+                    def correction_integer(key):
+                        value = data.get(key, 0)
+                        if isinstance(value, bool) or not isinstance(value, int):
+                            raise LedgerError("积分修正规则中的数字格式无效。")
+                        return value
+                    rate_bps = correction_integer("rateBps")
+                    step_jpy = correction_integer("stepJpy")
+                    points_per_step = correction_integer("pointsPerStep")
+                    days_after = correction_integer("daysAfter")
+                    monthly_day = correction_integer("monthlyDay")
+                    if mode == "rate":
+                        if not 1 <= rate_bps <= 10000:
+                            raise LedgerError("返还比例必须大于0且不超过100%。")
+                        step_jpy = points_per_step = 0
+                    elif mode == "threshold":
+                        if not 1 <= step_jpy <= 1_000_000_000 or not 1 <= points_per_step <= 1_000_000_000:
+                            raise LedgerError("每档消费金额和积分必须是有效整数。")
+                        rate_bps = 0
+                    else:
+                        raise LedgerError("请选择有效的积分计算方式。")
+                    if timing == "immediate":
+                        days_after = monthly_day = 0
+                    elif timing == "after_days":
+                        if not 1 <= days_after <= 365:
+                            raise LedgerError("延迟到账天数必须为1至365天。")
+                        monthly_day = 0
+                    elif timing == "monthly_day":
+                        if not 1 <= monthly_day <= 31:
+                            raise LedgerError("每月到账日期必须为1日至31日。")
+                        days_after = 0
+                    else:
+                        raise LedgerError("请选择有效的积分到账时间。")
+                    rule_override = {
+                        "payment_account_id": payment_id,
+                        "points_account_id": points_id,
+                        "mode": mode,
+                        "rate_bps": rate_bps,
+                        "step_jpy": step_jpy,
+                        "points_per_step": points_per_step,
+                        "timing": timing,
+                        "days_after": days_after,
+                        "monthly_day": monthly_day,
+                    }
+                    with db.connection:
+                        reward_minor = db._sync_auto_point_reward(
+                            transaction_id, rule_override=rule_override,
+                            basis_minor_override=basis_minor,
+                        )
+                db.set_setting(
+                    f"point_reward_manual_at:{transaction_id}",
+                    (getattr(self, "_backup_created_at", None) or datetime.now(timezone.utc)).isoformat(),
+                    "Protect manual points corrections from older background jobs",
+                )
+                cfg = self.config(uid)
+                warning_rows = cfg.get("pointRewardWarnings", [])
+                if isinstance(warning_rows, list):
+                    cfg["pointRewardWarnings"] = [
+                        row for row in warning_rows
+                        if not isinstance(row, dict)
+                        or transaction_id not in [int(value) for value in row.get("transactionIds", [])
+                                                  if str(value).isdigit()]
+                    ]
+                self.save_config(uid, cfg)
+                result.update({"message": "积分修正已保存。", "transactionId": transaction_id,
+                               "rewardMinor": reward_minor})
+            elif action == "reconcile":
                 result["adjustments"] = serial(reconcile_account_balances(
                     db, data["amounts"], data.get("date") or self.local_today(uid),
                     post_differences=bool(data.get("postDifferences", True))))
@@ -791,11 +1132,15 @@ class MobileWorkspace:
                     db, card_name=data["card"], source_account_name=data["source"],
                     amount=str(data["amount"]), occurred_on=data.get("date") or self.local_today(uid),
                     description=data.get("description", "信用卡还款"),
+                    recovery_date=data.get("recoveryDate") or data.get("date") or self.local_today(uid),
                 )
             elif action == "credit_plan":
                 save_credit_repayment_schedule(db, card_name=data["card"], source_account_name=data["source"],
                                                first_due_date=data["date"], due_time=data.get("time") or "09:00",
-                                               amount=data.get("amount") or None, today_value=self.local_today(uid))
+                                               amount=data.get("amount") or None,
+                                               recovery_mode=data.get("recoveryMode") or "same_day",
+                                               recovery_day=int(data.get("recoveryDay") or 1),
+                                               today_value=self.local_today(uid))
             elif action == "credit_plan_toggle":
                 set_credit_repayment_schedule_enabled(db, card_name=data["card"], enabled=bool(data["enabled"]),
                                                       today_value=self.local_today(uid))
@@ -819,6 +1164,7 @@ class MobileWorkspace:
                 current_date = local_now.date().isoformat()
                 result["credit"] = serial(process_due_credit_repayments(db, current_date, local_now.strftime("%H:%M")))
                 result["recurring"] = serial(process_due_recurring_transactions(db, current_date))
+                result["points"] = serial(process_due_point_rewards(db, current_date))
             elif action == "asset":
                 code = data["currency"]
                 digits = db.currency(code)["minor_digits"]
@@ -845,8 +1191,38 @@ class MobileWorkspace:
                     db.delete_food_consumption(int(data["id"]))
                 else:
                     db.delete_food_purchase_item(int(data["id"]))
-            elif action == "delete_transaction":
-                db.delete_transaction_with_backup(int(data["id"]))
+            elif action in {"delete_transaction", "delete_transactions"}:
+                raw_transaction_ids = [data["id"]] if action == "delete_transaction" else data.get("ids")
+                if not isinstance(raw_transaction_ids, list):
+                    raise LedgerError("批量删除列表无效，请刷新后重试。")
+                if any(isinstance(value, bool) for value in raw_transaction_ids):
+                    raise LedgerError("批量删除流水编号无效，请刷新后重试。")
+                try:
+                    transaction_ids = [int(value) for value in raw_transaction_ids]
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise LedgerError("批量删除流水编号无效，请刷新后重试。") from exc
+                db.delete_transactions_with_backup(transaction_ids)
+                cfg = self.config(uid)
+                warning_rows = cfg.get("pointRewardWarnings", [])
+                if isinstance(warning_rows, list):
+                    deleted_ids = {str(value) for value in transaction_ids}
+                    def warning_matches_deleted_transaction(warning):
+                        if not isinstance(warning, dict):
+                            return False
+                        warning_transaction_ids = warning.get("transactionIds", [])
+                        if not isinstance(warning_transaction_ids, (list, tuple, set)):
+                            warning_transaction_ids = []
+                        return (
+                            str(warning.get("id", "")) in deleted_ids
+                            or str(warning.get("transactionId", "")) in deleted_ids
+                            or bool(deleted_ids.intersection(str(value) for value in warning_transaction_ids))
+                        )
+
+                    cfg["pointRewardWarnings"] = [
+                        warning for warning in warning_rows
+                        if not warning_matches_deleted_transaction(warning)
+                    ]
+                    self.save_config(uid, cfg)
             elif action == "edit_transaction":
                 transaction_id = int(data["id"])
                 before = db.connection.execute(
@@ -890,6 +1266,7 @@ class MobileWorkspace:
                         item_names=item_names,
                     )
                 result["backup"] = backup_path.name
+                result["transactionIds"] = [transaction_id]
             elif action == "review_transaction":
                 db.confirm_transaction_review(int(data["id"]), account_name=data.get("account") or None)
             elif action == "delete_account":
@@ -1488,9 +1865,10 @@ class MobileWorkspace:
                             local_date = current_time.date().isoformat()
                             credit = process_due_credit_repayments(db, local_date, current_time.strftime("%H:%M"))
                             recurring = process_due_recurring_transactions(db, local_date)
+                            points = process_due_point_rewards(db, local_date)
                         finally:
                             db.close()
-                    if any(row.get("transaction_id") for row in credit + recurring):
+                    if any(row.get("transaction_id") for row in credit + recurring + points):
                         self.after_write(uid)
                 except Exception:
                     self.auto_status[uid] = "到期项目未能自动记账，请在定期付款中检查。"

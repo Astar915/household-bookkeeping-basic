@@ -65,6 +65,34 @@ let toastTimer;
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+function setupDialogBackdropDismiss(dialog,onDismiss=null){
+  if(!dialog)return;
+  dialog.setAttribute("closedby","closerequest");
+  dialog.__backdropDismiss=onDismiss;
+  if(dialog.dataset.backdropDismissInstalled==="1")return;
+  dialog.dataset.backdropDismissInstalled="1";
+  const isBackdrop=event=>{
+    if(event.target!==dialog)return false;
+    if(typeof dialog.getBoundingClientRect!=="function")return true;
+    const rect=dialog.getBoundingClientRect(),x=Number(event.clientX),y=Number(event.clientY);
+    if(!Number.isFinite(x)||!Number.isFinite(y))return true;
+    return x<rect.left||x>rect.right||y<rect.top||y>rect.bottom;
+  };
+  let pressed=null;
+  dialog.addEventListener("pointerdown",event=>{
+    if(event.isPrimary===false||(event.pointerType==="mouse"&&event.button!==0)){pressed=null;return;}
+    pressed={id:event.pointerId,outside:isBackdrop(event),x:event.clientX,y:event.clientY};
+  },true);
+  dialog.addEventListener("pointerup",event=>{
+    const start=pressed;pressed=null;
+    if(!start||start.id!==event.pointerId||!start.outside||!isBackdrop(event))return;
+    if(Math.hypot(Number(event.clientX)-start.x,Number(event.clientY)-start.y)>18)return;
+    if(typeof dialog.__backdropDismiss==="function")dialog.__backdropDismiss();
+    else if(dialog.open)dialog.close();
+  },true);
+  dialog.addEventListener("pointercancel",event=>{if(pressed?.id===event.pointerId)pressed=null;},true);
+}
+window.setupDialogBackdropDismiss=setupDialogBackdropDismiss;
 const t = (key, values = {}) => {
   let value = key.split(".").reduce((obj, part) => obj && obj[part], WORDS[currentLanguage]) ?? WORDS["zh-CN"][key] ?? key;
   if (typeof value !== "string") return key;
@@ -156,7 +184,81 @@ const cacheGet = key => idbRequest("cache", "readonly", s => s.get(key));
 const cacheSet = (key, value) => idbRequest("cache", "readwrite", s => s.put(value, key));
 const outboxAll = async () => (await idbRequest("outbox", "readonly", s => s.getAll())).filter(item => item.ownerId === currentUser?.id);
 const outboxDelete = opId => idbRequest("outbox", "readwrite", s => s.delete(opId));
-const outboxPut = operation => idbRequest("outbox", "readwrite", s => s.put(operation));
+const logoutLockKey = owner => `logout-lock:${owner}`;
+function outboxPut(operation) {
+  return new Promise((resolve,reject)=>{
+    const owner=String(operation?.ownerId||"");
+    if(!owner){reject(new Error("无法识别待同步记录所属账号。"));return;}
+    const tx=idb.transaction(["outbox","cache"],"readwrite"),outbox=tx.objectStore("outbox"),cache=tx.objectStore("cache");
+    let blocked=false,requestError=null;
+    const lock=cache.get(logoutLockKey(owner));
+    lock.onsuccess=()=>{
+      const marker=lock.result;
+      if(marker?.ownerId===owner&&Number(marker.expiresAt)>Date.now()){
+        blocked=true;
+        try{tx.abort();}catch{}
+        return;
+      }
+      if(marker)cache.delete(logoutLockKey(owner));
+      outbox.put(operation);
+    };
+    lock.onerror=()=>{requestError=lock.error;try{tx.abort();}catch{}};
+    tx.oncomplete=()=>resolve(operation);
+    tx.onerror=()=>{if(!blocked)reject(tx.error||requestError||new Error("本机待处理队列更新失败。"));};
+    tx.onabort=()=>reject(blocked?new Error("此账号正在退出登录，请稍后重试。"):tx.error||requestError||new Error("本机待处理队列更新失败。"));
+  });
+}
+function acquireLogoutLock(owner) {
+  return new Promise((resolve,reject)=>{
+    const tx=idb.transaction(["outbox","cache"],"readwrite"),outbox=tx.objectStore("outbox"),cache=tx.objectStore("cache");
+    const rowsRequest=outbox.getAll(),lockRequest=cache.get(logoutLockKey(owner));
+    let rowsReady=false,lockReady=false,rows=[],marker,refused="",requestError=null;
+    const decide=()=>{
+      if(!rowsReady||!lockReady)return;
+      if(rows.some(item=>item.ownerId===owner)){refused="pending";try{tx.abort();}catch{}return;}
+      if(marker?.ownerId===owner&&Number(marker.expiresAt)>Date.now()){refused="busy";try{tx.abort();}catch{}return;}
+      cache.put({ownerId:owner,expiresAt:Date.now()+30*60*1000},logoutLockKey(owner));
+    };
+    rowsRequest.onsuccess=()=>{rows=rowsRequest.result||[];rowsReady=true;decide();};
+    lockRequest.onsuccess=()=>{marker=lockRequest.result;lockReady=true;decide();};
+    rowsRequest.onerror=()=>{requestError=rowsRequest.error;try{tx.abort();}catch{}};
+    lockRequest.onerror=()=>{requestError=lockRequest.error;try{tx.abort();}catch{}};
+    tx.oncomplete=()=>resolve({ok:true});
+    tx.onerror=()=>{if(!refused)reject(tx.error||requestError||new Error("无法安全检查本机待同步记录。"));};
+    tx.onabort=()=>refused?resolve({ok:false,reason:refused}):reject(tx.error||requestError||new Error("无法安全检查本机待同步记录。"));
+  });
+}
+function releaseLogoutLock(owner) {
+  return new Promise((resolve,reject)=>{
+    const tx=idb.transaction("cache","readwrite"),cache=tx.objectStore("cache"),request=cache.get(logoutLockKey(owner));
+    request.onsuccess=()=>{if(request.result?.ownerId===owner)cache.delete(logoutLockKey(owner));};
+    tx.oncomplete=()=>resolve();tx.onerror=()=>reject(tx.error||request.error);tx.onabort=()=>reject(tx.error||request.error||new Error("无法解除退出状态。"));
+  });
+}
+function cleanupLoggedOutOwner(owner) {
+  return new Promise((resolve,reject)=>{
+    const tx=idb.transaction(["outbox","cache"],"readwrite"),outbox=tx.objectStore("outbox"),cache=tx.objectStore("cache");
+    const rowsRequest=outbox.getAll(),keysRequest=cache.getAllKeys(),lockRequest=cache.get(logoutLockKey(owner)),identityRequest=cache.get("identity");
+    let rowsReady=false,keysReady=false,lockReady=false,identityReady=false,rows=[],keys=[],marker,identity,refused=false,requestError=null;
+    const decide=()=>{
+      if(!rowsReady||!keysReady||!lockReady||!identityReady)return;
+      refused=marker?.ownerId!==owner||rows.some(item=>item.ownerId===owner);
+      if(!refused){
+        const ownedKey=key=>key===`bootstrap:${owner}`||key===`workspace:${owner}`||key===`workspace-meta:${owner}`||key.startsWith(`chat:${owner}:`);
+        for(const key of keys)if(ownedKey(String(key)))cache.delete(key);
+        if(identity?.id===owner)cache.delete("identity");
+      }
+      if(marker?.ownerId===owner)cache.delete(logoutLockKey(owner));
+    };
+    for(const [request,key] of [[rowsRequest,"rows"],[keysRequest,"keys"],[lockRequest,"lock"],[identityRequest,"identity"]]){
+      request.onsuccess=()=>{if(key==="rows"){rows=request.result||[];rowsReady=true;}else if(key==="keys"){keys=request.result||[];keysReady=true;}else if(key==="lock"){marker=request.result;lockReady=true;}else{identity=request.result;identityReady=true;}decide();};
+      request.onerror=()=>{requestError=request.error;try{tx.abort();}catch{}};
+    }
+    tx.oncomplete=()=>resolve({cleaned:!refused,pending:refused&&rows.some(item=>item.ownerId===owner)});
+    tx.onerror=()=>reject(tx.error||requestError||new Error("本机账号缓存清理失败。"));
+    tx.onabort=()=>reject(tx.error||requestError||new Error("本机账号缓存清理失败。"));
+  });
+}
 function outboxMutate(opId, mutate) {
   return new Promise((resolve,reject)=>{
     const tx=idb.transaction("outbox","readwrite"),store=tx.objectStore("outbox"),request=store.get(opId);
@@ -429,9 +531,10 @@ function updateConnection() {
   }
   const syncButton = $("#syncButton");
   if (syncButton) {
-    syncButton.disabled = sending || !navigator.onLine;
-    syncButton.textContent = sending ? t("syncing") : t("syncNow");
-    syncButton.title = t("uploadHint");
+    const review = currentLanguage==="ja-JP" ? "同期の競合を確認" : currentLanguage==="en-US" ? "Review sync conflict" : "查看同步冲突";
+    syncButton.disabled = !syncConflict && (sending || !navigator.onLine);
+    syncButton.textContent = syncConflict ? review : sending ? t("syncing") : t("syncNow");
+    syncButton.title = syncConflict ? review : t("uploadHint");
   }
 }
 
@@ -558,7 +661,9 @@ async function renderOutbox() {
     const main = document.createElement("div"); main.className = "outbox-main";
     const title = document.createElement("strong");
     if (item.type === "prepared_agent") title.textContent = item.previewTitle || (currentLanguage === "ja-JP" ? "Agent の記帳" : currentLanguage === "en-US" ? "Agent entry" : "Agent 记账");
-    else if (item.type === "pending_delete") title.textContent = `${currentLanguage === "ja-JP" ? "削除待ち" : currentLanguage === "en-US" ? "Pending deletion" : "待删除"}: ${item.rowSnapshot?.description || item.data?.id || ""}`;
+    else if (item.type === "pending_delete") title.textContent = Array.isArray(item.data?.ids)
+      ? `${currentLanguage === "ja-JP" ? "一括削除待ち" : currentLanguage === "en-US" ? "Pending batch deletion" : "批量删除待同步"} · ${item.data.ids.length}`
+      : `${currentLanguage === "ja-JP" ? "削除待ち" : currentLanguage === "en-US" ? "Pending deletion" : "待删除"}: ${item.rowSnapshot?.description || item.data?.id || ""}`;
     else if (item.type === "pending_action") title.textContent = item.displayLabel || (currentLanguage === "ja-JP" ? "台帳の変更" : currentLanguage === "en-US" ? "Ledger change" : "账本变更");
     else if (item.type === "transaction") title.textContent = `${item.data.date} · ${item.data.description} · ${item.data.amount} ${item.data.currency}`;
     else if (item.type === "account") title.textContent = `${t("newAccount")}: ${item.data.name}`;
@@ -589,6 +694,10 @@ async function renderOutbox() {
       row.append(undo);
     }
     if(item.conflict&&item.type==="prepared_agent"){
+      const copy=document.createElement("button");copy.type="button";copy.className="button text-button";
+      copy.dataset.action="queue-copy-draft";copy.dataset.id=item.opId;
+      copy.textContent=currentLanguage==="ja-JP"?"下書きをコピー":currentLanguage==="en-US"?"Copy draft":"复制草稿";
+      row.append(copy);
       const discard=document.createElement("button");discard.type="button";discard.className="button text-button";
       discard.dataset.action="queue-discard";discard.dataset.id=item.opId;
       discard.textContent=currentLanguage==="ja-JP"?"この端末の草稿を破棄":currentLanguage==="en-US"?"Discard local draft":"丢弃本机草稿";
@@ -708,9 +817,11 @@ async function sendPendingDelete(item, owner) {
     if(started.serverAccepted&&started.jobId){
       job=await api("/api/job?id="+encodeURIComponent(started.jobId));
     } else {
-      const data={id:started.data.id,confirmed:true};
+      const batchIds=Array.isArray(started.data.ids)?started.data.ids:null;
+      const action=batchIds?"delete_transactions":"delete_transaction";
+      const data=batchIds?{ids:batchIds,confirmed:true}:{id:started.data.id,confirmed:true};
       if(started.data.baseRevision)data.baseRevision=started.data.baseRevision;
-      job=await api("/api/action",{method:"POST",body:JSON.stringify({action:"delete_transaction",data,opId:started.opId})});
+      job=await api("/api/action",{method:"POST",body:JSON.stringify({action,data,opId:started.opId})});
       serverAccepted=true;
       const accepted={...started,serverAccepted:true,jobId:job.id||started.opId,serverAcceptedAt:new Date().toISOString(),error:""};
       await outboxPut(accepted);
@@ -829,9 +940,13 @@ async function saveOperation(type, data, successMessage) {
   renderAccounts(); renderCategories();
 }
 
+const requiresQueueDispatch = item => !(item.type === "prepared_agent" && item.conflict);
+const isExpiredPreparedAgent = (item, message) => item.type === "prepared_agent"
+  && /Agent 本机待同步数据已过期|待同步的 Agent 操作不存在或已过期/.test(message);
+
 async function syncQueue({manual=false}={}) {
   if (sending || !navigator.onLine || !currentUser) { updateConnection(); return; }
-  const queue = (await outboxAll()).sort((a,b) => a.createdAt.localeCompare(b.createdAt));
+  const queue = (await outboxAll()).filter(requiresQueueDispatch).sort((a,b) => a.createdAt.localeCompare(b.createdAt));
   if (!queue.length) { syncRetryAttempt=0; updateConnection(); if(manual)showToast(t("nothingToUpload")); return; }
   if(queue.some(item=>item.conflict)){updateConnection();if(manual)showToast(t("uploadConflict"),true);return;}
   if($("#cloudProgressDialog")?.open||$("#actionConfirmDialog")?.open){
@@ -896,12 +1011,13 @@ async function syncQueue({manual=false}={}) {
       }
       if (job.state !== "done") {
         const message = localizeServerError(job.result?.error || job.message || "同步失败");
-        const conflict = /云端账本已更新|云端已有更新|同步冲突|newer cloud change|base revision|revision conflict/i.test(message);
+        const expired = batch.some(item=>isExpiredPreparedAgent(item,message));
+        const conflict = expired || /云端账本已更新|云端已有更新|同步冲突|newer cloud change|base revision|revision conflict/i.test(message);
         for (const item of batch) await outboxPut({...item,error:message,conflict});
         await renderOutbox();
         if(conflict)for(const item of batch)if(item.type==="prepared_agent")void window.onPreparedAgentConflict?.({...item,error:message,conflict:true});
-        showToast(conflict ? (currentLanguage === "ja-JP" ? "クラウド側に新しい変更があるため同期を停止しました。記録はこの端末に保持しています。" : currentLanguage === "en-US" ? "A newer cloud change was found. Sync paused and the entry remains on this device." : "云端已有更新，已暂停同步；待同步记录仍保留在本机。") : message, true);
-        if(!conflict)scheduleSyncRetry();
+        showToast(conflict&&!expired ? (currentLanguage === "ja-JP" ? "クラウド側に新しい変更があるため同期を停止しました。記録はこの端末に保持しています。" : currentLanguage === "en-US" ? "A newer cloud change was found. Sync paused and the entry remains on this device." : "云端已有更新，已暂停同步；待同步记录仍保留在本机。") : message, true);
+        if(!conflict||(batch.every(item=>item.type==="prepared_agent")&&end<queue.length))scheduleSyncRetry();
         return;
       }
       const response = job.result || {};
@@ -910,18 +1026,21 @@ async function syncQueue({manual=false}={}) {
       for (const item of batch) {
         const result = results.get(item.opId);
         if (result?.ok) {
-          if (item.type === "prepared_agent") await window.onPreparedAgentSynced?.(item, response.revision || "");
+          if (item.type === "prepared_agent") {
+            await window.onPreparedAgentSynced?.(item, response.revision || "");
+            needsBootstrapRefresh = true;
+          }
           else { window.onLocalQueueSynced?.(item); needsBootstrapRefresh = true; }
           await outboxDelete(item.opId);
         } else if (result) {
-          const message=localizeServerError(result.error || "同步失败"),conflict=/云端账本已更新|云端已有更新|同步冲突|newer cloud change|base revision|revision conflict/i.test(message);
+          const message=localizeServerError(result.error || "同步失败"),conflict=/云端账本已更新|云端已有更新|同步冲突|newer cloud change|base revision|revision conflict/i.test(message)||isExpiredPreparedAgent(item,message);
           await outboxPut({...item,error:message,conflict});
           if(conflict&&item.type==="prepared_agent")void window.onPreparedAgentConflict?.({...item,error:message,conflict:true});
         }
       }
       start += batch.length;
     }
-    const remaining = await outboxAll();
+    const remaining = (await outboxAll()).filter(requiresQueueDispatch);
     if (!remaining.length) {
       syncRetryAttempt=0;
       if (needsBootstrapRefresh) {
@@ -1032,9 +1151,14 @@ function setupEvents() {
     currentLanguage = next; localStorage.setItem("hh-language",currentLanguage); applyLanguage();
     if (currentUser && serverReachable) try { await fetchBootstrap(); } catch {}
   });
-  $("#syncButton").addEventListener("click", () => { void syncQueue({manual:true}); });
+  $("#syncButton").addEventListener("click", () => {
+    if(syncConflict && typeof window.openPendingSyncReview==="function"){window.openPendingSyncReview();return;}
+    void syncQueue({manual:true});
+  });
   $("#logoutButton").addEventListener("click", async () => {
     if (!navigator.onLine || !serverReachable) { showToast(t("logoutOffline"),true); return; }
+    const owner=currentUser?.id;
+    if(!owner){showToast(t("login"),true);return;}
     if ((await outboxAll()).length) {
       await syncQueue();
       if ((await outboxAll()).length) {
@@ -1042,11 +1166,29 @@ function setupEvents() {
         showToast(message,true); return;
       }
     }
-    try { await api("/api/logout",{method:"POST",body:"{}"}); }
-    catch (error) { showToast(error.message,true); return; }
-    await cacheSet("identity",null);
-    await new Promise(resolve => { const tx=idb.transaction(["outbox","cache"],"readwrite"); tx.objectStore("outbox").clear(); tx.objectStore("cache").clear(); tx.oncomplete=resolve; });
-    currentUser=null; cachedBootstrap=null; csrfToken=""; serverReachable=true; showLoggedOut();
+    let lockAcquired=false;
+    try {
+      const lock=await acquireLogoutLock(owner);
+      if(!lock.ok){
+        const message=lock.reason==="pending"
+          ?(currentLanguage==="ja-JP"?"未同期の記録が追加されたためログアウトを停止しました。同期後に再度お試しください。":currentLanguage==="en-US"?"Sign out paused because a new entry is waiting to sync. Sync it first.":"刚有新的待同步记录，已暂停退出。请先完成同步后再试。")
+          :(currentLanguage==="ja-JP"?"別のウィンドウでログアウト処理中です。完了後に再度お試しください。":currentLanguage==="en-US"?"Sign out is already running in another window. Try again when it finishes.":"另一个窗口正在处理退出，请稍后重试。");
+        showToast(message,true);return;
+      }
+      lockAcquired=true;
+      const session=await api("/api/session");
+      if(session?.user?.id!==owner)throw new Error(currentLanguage==="ja-JP"?"ログイン中のアカウントが変わりました。画面を更新してください。":currentLanguage==="en-US"?"The signed-in account changed. Refresh this page before signing out.":"当前登录账号已变化，请刷新页面后再退出。");
+      await api("/api/logout",{method:"POST",body:JSON.stringify({ownerId:owner})});
+    }catch(error){
+      if(lockAcquired)try{await releaseLogoutLock(owner);}catch{}
+      showToast(error.message,true);return;
+    }
+    if(currentUser?.id!==owner)return;
+    let cleanup={cleaned:false,pending:false},cleanupFailed=false;
+    try{cleanup=await cleanupLoggedOutOwner(owner);}catch{cleanupFailed=true;try{await releaseLogoutLock(owner);}catch{}}
+    currentUser=null;cachedBootstrap=null;csrfToken="";serverReachable=true;showLoggedOut();
+    if(cleanupFailed)showToast(currentLanguage==="ja-JP"?"サーバーからログアウトしました。端末のアカウント情報は削除できなかったため、この端末の保存データは残しています。":currentLanguage==="en-US"?"Signed out from the server. Local account data could not be cleaned, so it was left intact.":"已从服务器退出，但无法清理本机账号数据，因此保留了本机数据。",true);
+    else if(cleanup.pending)showToast(currentLanguage==="ja-JP"?"サーバーからログアウトしました。新しい未同期記録は削除せず、このアカウント用に保持しました。":currentLanguage==="en-US"?"Signed out from the server. A new unsynced entry was kept for this account.":"已从服务器退出；新出现的待同步记录已保留在原账号下，没有删除。",true);
   });
   $$(".segmented button").forEach(button => button.addEventListener("click", async () => {
     selectedKind = button.dataset.kind;

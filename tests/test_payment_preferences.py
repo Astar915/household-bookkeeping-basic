@@ -163,6 +163,43 @@ class PaymentPromptStoreTests(unittest.TestCase):
 
         self.assertEqual(self.store.all_profiles(), legacy)
 
+    def test_allocation_mode_and_stable_source_policies_round_trip(self) -> None:
+        profile = {
+            "payment_method": "Main Card",
+            "purpose": "外食",
+            "currency": "JPY",
+            "account_order": ["Points", "Wallet", "Main Card"],
+            "allocation_mode": "per_source",
+            "account_order_sources": [
+                {"account_id": "11", "account_name": "Points", "insufficient_strategy": "partial"},
+                {"account_id": "12", "account_name": "Wallet", "insufficient_strategy": "skip"},
+                {"account_id": "13", "account_name": "Main Card", "insufficient_strategy": "partial"},
+            ],
+        }
+
+        self.store.save_profiles([profile])
+
+        loaded = self.store.all_profiles()[0]
+        self.assertEqual(loaded["allocation_mode"], "per_source")
+        self.assertEqual(loaded["account_order_sources"], profile["account_order_sources"])
+        saved = json.loads(self.path.read_text(encoding="utf-8"))["profiles"][0]
+        self.assertNotIn("_allocation_mode_explicit", saved)
+
+    def test_legacy_mode_remains_implicit_when_saved_with_editor_metadata(self) -> None:
+        profile = {
+            "payment_method": "Main Card",
+            "purpose": "外食；当Wallet余额不足以支付整个账单时，顺延使用下一种付款方式",
+            "account_order": ["Wallet", "Main Card"],
+            "allocation_mode": "split",
+            "_allocation_mode_explicit": False,
+        }
+
+        self.store.save_profiles([profile])
+
+        saved = json.loads(self.path.read_text(encoding="utf-8"))["profiles"][0]
+        self.assertNotIn("allocation_mode", saved)
+        self.assertNotIn("_allocation_mode_explicit", saved)
+
 
 if __name__ == "__main__":
     unittest.main()
